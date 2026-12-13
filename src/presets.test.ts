@@ -77,10 +77,11 @@ test("an explicit model id still wins over an unusable default", () => {
   assert.equal(resolveModel("org/model", "--foo").modelId, "org/model");
 });
 
-test("every preset has a boolean reasoning flag, true only for the DeepSeek-R1 distill", () => {
+test("every preset has a boolean reasoning flag, true for DeepSeek-R1, Gemma 4, and SmolLM3", () => {
+  const reasoningKeys = new Set(["deepseek_r1_1_5b", "gemma4_e2b", "smollm3_3b"]);
   for (const preset of MODEL_PRESETS) {
     assert.equal(typeof preset.reasoning, "boolean", preset.key);
-    assert.equal(preset.reasoning, preset.key === "deepseek_r1_1_5b", preset.key);
+    assert.equal(preset.reasoning, reasoningKeys.has(preset.key), preset.key);
   }
 });
 

@@ -4,6 +4,28 @@ All notable changes to `@taoc/pi-mlx-models` are listed here. Releases before 0.
 
 ## Unreleased
 
+### Added
+
+- **`/health` zombie-worker probing in `/mlx-status`.** Probes `mlx_lm.server`'s `/health` endpoint alongside `/v1/models` so a dead generation thread (HTTP 503 while `/v1/models` still returns 200) is detected and reported as `down` with `/mlx-restart` guidance.
+- **Anti-repetition sampling settings.** Added `model.sampling.presencePenalty`, `model.sampling.frequencyPenalty`, `model.sampling.repetitionContextSize`, `model.sampling.xtcProbability`, and `model.sampling.xtcThreshold` in config and request overrides.
+- **Startup advisories.** Added `highContextNotice` (warning when a model advertises >= 65536 context without a configured window cap or memory limit) and `launchWarnings` (notifying when `sampling.seed` disables batching, `numDraftTokens` is set without `draftModel`, or `chatTemplate` and `useDefaultChatTemplate` are both set).
+- **Model-level `limits`.** `model.limits.*` (`contextWindow`, `maxTokens`, `reasoning`, `input`) can now be configured on the `model` block and `models[id]` entries in addition to profiles.
+
+### Changed
+
+- **Unconditional `mlx_lm.server`-safe `compat` defaults.** Every registered model now sets `supportsDeveloperRole: false`, `supportsReasoningEffort: false`, `supportsStore: false`, `supportsLongCacheRetention: false`, and `maxTokensField: "max_tokens"`.
+- **Reasoning presets & detection.** Marked `gemma4_e2b` and `smollm3_3b` presets as reasoning models (`reasoning: true`) and expanded `REASONING_NAME_TOKENS` with `deepseekr1`.
+- **Stricter KV quantization & template-arg validation.** Restricted `server.kvBits` to `2, 3, 4, 5, 6, 8` (rejecting `7`) and `server.kvGroupSize` to `32, 64, 128`; rejected reserved `model.chatTemplateArgs` keys (`tools`, `tokenize`, `add_generation_prompt`); enforced `limits.maxTokens < limits.contextWindow`.
+- **Trust & build hardening.** Added `server.allowedOrigins` to startup trust confirmations; contained project-layer `model.adapterPath` to the project directory; updated `npm run build` to clean `dist/` first (`rm -rf dist && tsc -p tsconfig.json`); tightened `@earendil-works/pi-coding-agent` peer dependency to `>=0.73.0`.
+
+### Fixed
+
+- **Post-ready stderr & progress lifecycle.** Disarmed `BIND_FAILURE` kill triggers and `parseStderr` once the server is ready, and guarded `Progress` after `clear()` so post-ready stderr cannot kill a live server or restart spinner timers.
+- **Clean shutdown & process-group cleanup.** Raised `shutdownWaitMs` to 8000 ms, passed `killWaitMs: 2500` on `session_shutdown`, spawned `mlx_lm.server` in its own process group (`detached: true`) with group `SIGKILL` and a `process.once("exit")` fallback, and cleared provider models directly on shutdown without polling `/v1/models`.
+- **Per-session isolation & crash handling.** Exported a fresh-instance extension factory per session, registered commands and hooks before initial `registerProvider`, surfaced post-ready crash notifications with exit signal/stderr diagnostics and provider cleanup, and fixed `runStart` abandonment/orphan races.
+- **Adapter & token-limit forwarding.** Forwarded resolved `adapterPath` as `adapters` on warm-up and completion requests so `mlx_lm.server` does not reload the base model without the adapter, and preserved smaller per-request `max_completion_tokens` / `max_tokens` limits from pi.
+- **Paths, networking, runtime & `/mlx-config`.** Resolved `~/...` and relative local model paths against `ctx.cwd` and checked `~/.cache/huggingface/hub`; fixed IPv6/wildcard `deriveBaseUrl` and `probePort`; hardened `runtime.ts` env isolation and `--clear` recovery for broken venvs; fixed `flagprobe.ts` process-group timeout handling; fixed `/mlx-config` `createProfile` TOCTOU wipe, `model.sampling.stop` trimming/`[` handling, multi-error config repair, and unquoted input placeholders; updated `README.md` install instructions.
+
 ## 0.4.0 - 2026-10-24
 
 ### Changed

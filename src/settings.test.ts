@@ -19,6 +19,7 @@ import {
   initFlagSpecs,
   isAutoStartRequested,
   kvNotices,
+  launchWarnings,
   pinNotice,
   pinUnreadableNotice,
   prepareSettings,
@@ -2417,6 +2418,7 @@ for (const bits of [2, 8]) {
 
 const BAD_KV_BITS: ReadonlyArray<[unknown, string]> = [
   [1, "1"],
+  [7, "7"],
   [9, "9"],
   [0, "0"],
   [4.5, "4.5"],
@@ -2426,9 +2428,9 @@ const BAD_KV_BITS: ReadonlyArray<[unknown, string]> = [
 ];
 
 for (const [value, shown] of BAD_KV_BITS) {
-  test(`server.kvBits: ${shown} in the global file is refused naming the range`, () => {
+  test(`server.kvBits: ${shown} in the global file is refused naming the allowed values`, () => {
     assert.deepEqual(refused({ global: ok({ server: { kvBits: value } }) }), [
-      `server.kvBits (${GLOBAL}): ${shown} is not an integer from 2 to 8 (flag --kv-bits)`,
+      `server.kvBits (${GLOBAL}): ${shown} must be one of 2, 3, 4, 5, 6, 8 (flag --kv-bits)`,
     ]);
   });
 }
@@ -2450,18 +2452,18 @@ test("kvNotices: without kvBits there is neither a warning nor an info note", ()
 
 // ---- kvGroupSize, quantizedKvStart and the interaction notes (SRV-05, D-10, D-12) ----
 
-test("server.kvGroupSize: 1 and 64 in the global file are accepted and emitted as --kv-group-size=N", () => {
-  for (const value of [1, 64]) {
+test("server.kvGroupSize: 32, 64 and 128 in the global file are accepted and emitted as --kv-group-size=N", () => {
+  for (const value of [32, 64, 128]) {
     const { prepared } = resolved({ global: ok({ server: { kvGroupSize: value } }) });
     assert.deepEqual(prepared.flags.map((flag) => flag.args), [[`--kv-group-size=${value}`]]);
     assert.deepEqual(toLaunchSpec(buildOk(prepared)).extraArgs, [`--kv-group-size=${value}`]);
   }
 });
 
-for (const [value, shown] of [[0, "0"], [-1, "-1"], [1.5, "1.5"], ["64", '"64"'], [true, "true"]] as const) {
-  test(`server.kvGroupSize: ${shown} in the global file is refused naming the minimum`, () => {
+for (const [value, shown] of [[0, "0"], [-1, "-1"], [1, "1"], [16, "16"], [1.5, "1.5"], ["64", '"64"'], [true, "true"]] as const) {
+  test(`server.kvGroupSize: ${shown} in the global file is refused naming the allowed values`, () => {
     assert.deepEqual(refused({ global: ok({ server: { kvGroupSize: value } }) }), [
-      `server.kvGroupSize (${GLOBAL}): ${shown} is not an integer of at least 1 (flag --kv-group-size)`,
+      `server.kvGroupSize (${GLOBAL}): ${shown} must be one of 32, 64, 128 (flag --kv-group-size)`,
     ]);
   });
 }
@@ -3219,15 +3221,20 @@ test("a top-level request key is an unknown key with no hint (D-08)", () => {
 
 // -- the order of the rows --
 
-test("the eight sampling rows follow model.chatTemplateArgs in key order, and the server flags come out in that order", () => {
+test("the sampling rows follow model.chatTemplateArgs in key order, and the server flags come out in that order", () => {
   const paths = SETTINGS.map((row) => row.path);
   const first = paths.indexOf("model.chatTemplateArgs") + 1;
-  assert.deepEqual(paths.slice(first, first + 8), [
+  assert.deepEqual(paths.slice(first, first + 13), [
     "model.sampling.temperature",
     "model.sampling.topP",
     "model.sampling.topK",
     "model.sampling.minP",
     "model.sampling.repetitionPenalty",
+    "model.sampling.presencePenalty",
+    "model.sampling.frequencyPenalty",
+    "model.sampling.repetitionContextSize",
+    "model.sampling.xtcProbability",
+    "model.sampling.xtcThreshold",
     "model.sampling.maxTokens",
     "model.sampling.stop",
     "model.sampling.seed",
@@ -3739,16 +3746,14 @@ test("defaultProfile in the model block is refused: it belongs to one model", ()
   ]);
 });
 
-test("limits is per profile only: in the model block it is an unknown key that says where limits belongs", () => {
-  const result = resolve({ global: ok({ model: { limits: {} } }) });
-  assert.ok(!result.ok);
-  assert.deepEqual(result.errors, ["model.limits (global config.json): unknown key (limits belongs inside a profile)"]);
-});
+test("limits can be configured in the model block and in a models entry as well as in profiles", () => {
+  const modelLaunch = launchOf({ global: ok({ model: { limits: { contextWindow: 65536, maxTokens: 4096 } } }) });
+  assert.equal(modelLaunch.limits.contextWindow?.value, 65536);
+  assert.equal(modelLaunch.limits.maxTokens?.value, 4096);
 
-test("limits is per profile only: in a models entry it is an unknown key that says where limits belongs", () => {
-  const result = resolve({ global: ok({ models: { qwen3_4b: { limits: {} } } }) });
-  assert.ok(!result.ok);
-  assert.deepEqual(result.errors, ['models["qwen3_4b"].limits (global config.json): unknown key (limits belongs inside a profile)']);
+  const entryLaunch = launchOf({ global: ok({ models: { qwen3_4b: { limits: { contextWindow: 32768, reasoning: true } } } }) });
+  assert.equal(entryLaunch.limits.contextWindow?.value, 32768);
+  assert.equal(entryLaunch.limits.reasoning?.value, true);
 });
 
 test("layering: a profile in the global file beats a project model block for the same key", () => {
@@ -3986,13 +3991,7 @@ test("an unknown key inside limits is a line of its own: no hint, a did-you-mean
   assert.equal(({} as Record<string, unknown>).polluted, undefined);
 });
 
-test("limits in the model block, a models entry or at the top level is an unknown key; the first two say where it belongs", () => {
-  assert.deepEqual(refused({ global: ok({ model: { limits: { maxTokens: 4096 } } }) }), [
-    `model.limits (${GLOBAL}): unknown key (limits belongs inside a profile)`,
-  ]);
-  assert.deepEqual(refused({ global: ok({ models: { qwen3_4b: { limits: { maxTokens: 4096 } } } }) }), [
-    `models["qwen3_4b"].limits (${GLOBAL}): unknown key (limits belongs inside a profile)`,
-  ]);
+test("limits at the top level or misspelled in model is an unknown key", () => {
   assert.deepEqual(refused({ global: ok({ limits: { maxTokens: 4096 } }) }), [`limits (${GLOBAL}): unknown key`]);
   assert.deepEqual(refused({ global: ok({ model: { limitz: {} } }) }), [`model.limitz (${GLOBAL}): unknown key`]);
 });
@@ -4435,4 +4434,93 @@ test("exports: PROFILE_NAME, PROFILE_NAME_SHORT_RULE and MAX_FILE_BYTES are shar
   assert.equal(typeof shared.PROFILE_NAME_SHORT_RULE, "string");
   assert.ok((shared.PROFILE_NAME_SHORT_RULE as string).length > 0);
   assert.equal(shared.MAX_FILE_BYTES, 262144);
+});
+
+test("new anti-repetition sampling rows validate ranges and attach to request without server flags", () => {
+  const launch = launchOf({
+    global: ok({
+      model: {
+        sampling: {
+          presencePenalty: -1.5,
+          frequencyPenalty: 2,
+          repetitionContextSize: 64,
+          xtcProbability: 0.25,
+          xtcThreshold: 0.1,
+        },
+      },
+    }),
+  });
+  assert.deepEqual(launch.request.sampling, {
+    presencePenalty: -1.5,
+    frequencyPenalty: 2,
+    repetitionContextSize: 64,
+    xtcProbability: 0.25,
+    xtcThreshold: 0.1,
+  });
+  assert.deepEqual(toLaunchSpec(launch).extraArgs, []);
+
+  assert.ok(refused({ global: ok({ model: { sampling: { presencePenalty: 2.5 } } }) })[0].includes("presencePenalty"));
+  assert.ok(refused({ global: ok({ model: { sampling: { frequencyPenalty: -2.1 } } }) })[0].includes("frequencyPenalty"));
+  assert.ok(refused({ global: ok({ model: { sampling: { repetitionContextSize: 0 } } }) })[0].includes("repetitionContextSize"));
+  assert.ok(refused({ global: ok({ model: { sampling: { xtcProbability: 1.1 } } }) })[0].includes("xtcProbability"));
+  assert.ok(refused({ global: ok({ model: { sampling: { xtcThreshold: -0.1 } } }) })[0].includes("xtcThreshold"));
+});
+
+test("chatTemplateArgs rejects top-level reserved keys tools, tokenize, and add_generation_prompt", () => {
+  for (const key of ["tools", "tokenize", "add_generation_prompt"]) {
+    const errs = refused({ global: ok({ model: { chatTemplateArgs: { [key]: true } } }) });
+    assert.equal(errs.length, 1);
+    assert.ok(errs[0].includes(`reserved key ${key}`), errs[0]);
+  }
+});
+
+test("defaultModel rejects leading dash and control characters", () => {
+  assert.equal(refused({ global: ok({ defaultModel: "--help" }) }).length, 1);
+  assert.equal(refused({ global: ok({ defaultModel: "a\nb" }) }).length, 1);
+});
+
+test("buildLaunch rejects limits.maxTokens >= limits.contextWindow", () => {
+  const errs = errorsWith({ global: ok({ model: { limits: { contextWindow: 4096, maxTokens: 4096 } } }) }, {});
+  assert.equal(errs.length, 1);
+  assert.ok(errs[0].includes("must be less than model.limits.contextWindow"));
+});
+
+test("project model.adapterPath outside cwd is refused in buildLaunch, while inside cwd is accepted and sets request.adapterPath and warmupAdapters", () => {
+  const outside = errorsWith({ project: ok({ model: { adapterPath: "../outside" } }) }, {});
+  assert.equal(outside.length, 1);
+  assert.ok(outside[0].includes("outside the project directory"));
+
+  const inside = launchOf({ project: ok({ model: { adapterPath: "./adapters" } }) });
+  assert.equal(inside.request.adapterPath, join(LAUNCH_CTX.cwd, "adapters"));
+  assert.equal((toLaunchSpec(inside) as { warmupAdapters?: string }).warmupAdapters, join(LAUNCH_CTX.cwd, "adapters"));
+});
+
+test("trustRisks includes server.allowedOrigins when set outside the project layer", () => {
+  const risks = trustRisks(resolved({ global: ok({ server: { allowedOrigins: ["https://example.test"] } }) }).prepared);
+  assert.deepEqual(risks.map((r) => r.kind), ["allowedOrigins"]);
+});
+
+test("launchWarnings warns on seed, numDraftTokens without draftModel, and chatTemplate with useDefaultChatTemplate", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-mlx-warnings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tpl = join(dir, "t.jinja");
+  writeFileSync(tpl, "{{ messages }}");
+
+  const { prepared } = resolved({
+    global: ok({
+      model: {
+        sampling: { seed: 42 },
+        numDraftTokens: 4,
+        chatTemplate: tpl,
+        useDefaultChatTemplate: true,
+      },
+    }),
+  });
+  const built = buildLaunch(prepared, QWEN, { cwd: dir, home: dir });
+  assert.ok(built.ok);
+  const warnings = launchWarnings(built.launch);
+  assert.equal(warnings.length, 3);
+  assert.ok(warnings[0].includes("sampling.seed"));
+  assert.ok(warnings[1].includes("numDraftTokens"));
+  assert.ok(warnings[2].includes("chatTemplate"));
 });

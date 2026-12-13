@@ -13,7 +13,8 @@ function fakeHost(overrides: Partial<RuntimeHost> & { venv?: boolean } = {}) {
     exists: () => overrides.venv ?? false,
     run: async (cmd, args, onLine) => {
       calls.push([cmd, ...args]);
-      onLine?.("Downloading 42%");
+      if (args[0] === "--version") onLine?.("Python 3.12.0");
+      else onLine?.("Downloading 42%");
     },
     ...overrides,
   };
@@ -32,7 +33,7 @@ test("upgrade always runs the pip steps, in phase order", async () => {
   const { host, calls } = fakeHost({ venv: true });
   const events: RuntimeEvent[] = [];
   await ensureInstalled({ host, upgrade: true, onEvent: (e) => events.push(e) });
-  assert.equal(calls.length, 3, "the venv version probe plus the two pip steps");
+  assert.equal(calls.length, 4, "the venv version probe, pip check, and the two pip steps");
   assert.deepEqual(
     [...new Set(events.map((e) => e.phase))],
     ["python", "venv", "pip", "mlx-lm"],
@@ -50,7 +51,7 @@ test("a broken venv falls through to reinstall without upgrade", async () => {
     },
   });
   await ensureInstalled({ host });
-  assert.equal(calls.length, 4, "import check, venv version probe and the two pip steps");
+  assert.equal(calls.length, 5, "import check, venv version probe, pip check, and the two pip steps");
 });
 
 test("missing venv is created with the discovered python", async () => {
@@ -93,7 +94,7 @@ test("an exact pin gives the single spec mlx-lm==X and no lower bound", async ()
 test("a pin below the installed version is not special-cased: the step keeps --upgrade and never forces a reinstall", async () => {
   const { host, calls } = fakeHost({ venv: true });
   await ensureInstalled({ host, upgrade: true, policy: { version: "0.30.7" } });
-  assert.equal(calls.length, 3, "the venv version probe plus the two pip steps, nothing that looks up the installed version");
+  assert.equal(calls.length, 4, "the venv version probe, pip check, and the two pip steps, nothing that looks up the installed version");
   assert.ok(mlxLmStep(calls).includes("--upgrade"));
   assert.ok(!calls.flat().includes("--force-reinstall"));
 });
@@ -558,10 +559,26 @@ test("a venv on Python 3.11 or newer is kept", async () => {
   }
 });
 
-test("a venv whose version cannot be read is left alone", async () => {
+test("a venv whose version cannot be read is recreated", async () => {
   const { host, calls } = venvHost("not a version");
   await ensureInstalled({ host });
-  assert.deepEqual(recreates(calls), []);
+  assert.deepEqual(recreates(calls), [["/py3", "-m", "venv", "--clear", VENV_DIR]]);
+});
+
+test("a venv whose pip is missing is recreated before pip install", async () => {
+  const calls: string[][] = [];
+  const host: RuntimeHost = {
+    findPython: () => "/py3",
+    exists: () => true,
+    run: async (cmd, args, onLine) => {
+      calls.push([cmd, ...args]);
+      if (args[0] === "-c") throw new Error("No module named mlx_lm");
+      if (args[0] === "--version") onLine?.("Python 3.12.0");
+      if (args[0] === "-m" && args[1] === "pip" && args[2] === "--version") throw new Error("No module named pip");
+    },
+  };
+  await ensureInstalled({ host });
+  assert.deepEqual(recreates(calls), [["/py3", "-m", "venv", "--clear", VENV_DIR]]);
 });
 
 test("a working install is not probed for its version at all", async () => {
@@ -682,4 +699,60 @@ test("runtimeInstalled: ensureInstalled with upgrade does not ask whether the ve
   await ensureInstalled({ host });
   assert.equal(withUpgrade, 1, "only the venv step asks");
   assert.equal(existsCalls, 1, "the short cut asks once and an installed runtime stops there");
+});
+
+test("run sanitizes Python and pip environment variables", async () => {
+  const prev = {
+    PYTHONPATH: process.env.PYTHONPATH,
+    PYTHONHOME: process.env.PYTHONHOME,
+    VIRTUAL_ENV: process.env.VIRTUAL_ENV,
+    PIP_USER: process.env.PIP_USER,
+  };
+  process.env.PYTHONPATH = "/evil";
+  process.env.PYTHONHOME = "/evil-home";
+  process.env.VIRTUAL_ENV = "/evil-venv";
+  process.env.PIP_USER = "1";
+  const lines: string[] = [];
+  try {
+    await run(
+      process.execPath,
+      [
+        "-e",
+        "console.log(JSON.stringify({ safe: process.env.PYTHONSAFEPATH, nouser: process.env.PYTHONNOUSERSITE, pp: process.env.PYTHONPATH ?? null, ph: process.env.PYTHONHOME ?? null, ve: process.env.VIRTUAL_ENV ?? null, pu: process.env.PIP_USER ?? null }))",
+      ],
+      (line) => lines.push(line),
+    );
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+  assert.deepEqual(JSON.parse(lines[0]), {
+    safe: "1",
+    nouser: "1",
+    pp: null,
+    ph: null,
+    ve: null,
+    pu: null,
+  });
+});
+
+test("run buffers partial lines across chunk boundaries", async () => {
+  const lines: string[] = [];
+  await run(
+    process.execPath,
+    ["-e", "process.stdout.write('hel'); setTimeout(() => process.stdout.write('lo\\nwor'), 20); setTimeout(() => process.stdout.write('ld'), 40);"],
+    (line) => lines.push(line),
+  );
+  assert.deepEqual(lines, ["hello", "world"]);
+});
+
+test("run aborts immediately when signal is aborted", async () => {
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(new Error("cancelled")), 50);
+  await assert.rejects(
+    run(process.execPath, ["-e", "setInterval(() => {}, 1000)"], undefined, { signal: ac.signal }),
+    /cancelled/,
+  );
 });

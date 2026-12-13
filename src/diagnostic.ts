@@ -12,6 +12,7 @@ const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
  * space. `from` picks which end survives the clip.
  */
 export const clipDiagnostic = (text: string, max: number, from: "start" | "end" = "end"): string => {
+  if (max <= 0) return "";
   const clean = text.replace(CONTROLS, " ").trim();
   return from === "end" ? clean.slice(-max) : clean.slice(0, max);
 };

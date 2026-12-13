@@ -247,3 +247,10 @@ test("/mlx-start echoes a stray URL given as a second argument with its user nam
   assert.equal(error, "unexpected extra argument https://***@mirror.example/simple/ (only one model is accepted)");
   assert.ok(!error.includes("pa?ss") && !error.includes("bob"), error);
 });
+
+test("empty flag specs say the command takes no flags", () => {
+  assert.deepEqual(parseStartArgs("--unknown", [], { command: "/mlx-stop", takesModel: false }), {
+    ok: false,
+    error: "unknown flag --unknown (/mlx-stop takes no flags)",
+  });
+});

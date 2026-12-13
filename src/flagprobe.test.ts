@@ -227,12 +227,24 @@ test("Windows line endings and empty text are handled", () => {
 
 // ---- the probe environment ----
 
-test("probeEnv forces safe path and no colour, removes FORCE_COLOR and leaves the rest alone", () => {
-  const base = { PATH: "/bin", HOME: "/home/x", FORCE_COLOR: "1", NO_COLOR: "", PYTHONSAFEPATH: "" } as NodeJS.ProcessEnv;
+test("probeEnv forces safe path, no usersite, columns=200 and no colour, removes FORCE_COLOR/PYTHONPATH/PYTHONHOME", () => {
+  const base = {
+    PATH: "/bin",
+    HOME: "/home/x",
+    FORCE_COLOR: "1",
+    PYTHONPATH: "/evil",
+    PYTHONHOME: "/evil-home",
+    NO_COLOR: "",
+    PYTHONSAFEPATH: "",
+  } as NodeJS.ProcessEnv;
   const env = probeEnv(base);
   assert.equal(env.PYTHONSAFEPATH, "1");
+  assert.equal(env.PYTHONNOUSERSITE, "1");
   assert.equal(env.NO_COLOR, "1");
+  assert.equal(env.COLUMNS, "200");
   assert.equal("FORCE_COLOR" in env, false);
+  assert.equal("PYTHONPATH" in env, false);
+  assert.equal("PYTHONHOME" in env, false);
   assert.equal(env.PATH, "/bin");
   assert.equal(env.HOME, "/home/x");
   assert.equal(base.FORCE_COLOR, "1", "the base environment is not modified");
@@ -291,7 +303,7 @@ test("a probe of 0.32.2 reports the version and all 27 flags, with the documente
     assert.equal(call.env.PYTHONSAFEPATH, "1");
     assert.equal(call.env.NO_COLOR, "1");
     assert.equal("FORCE_COLOR" in call.env, false);
-    assert.equal(call.timeoutMs, 15_000);
+    assert.equal(call.timeoutMs, 45_000);
     assert.equal(call.maxBytes, 262_144);
   }
 });
@@ -578,3 +590,8 @@ test(
     for (const flag of ["--model", "--host", "--port"]) assert.ok(result.flags.has(flag), flag);
   },
 );
+
+test("parseHelpFlags matches uppercase and underscore flag names", () => {
+  const flags = parseHelpFlags("options:\n  --My_Flag VAL  desc\n  --lower-flag  desc\n");
+  assert.deepEqual([...flags].sort(), ["--My_Flag", "--lower-flag"]);
+});

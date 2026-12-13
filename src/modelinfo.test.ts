@@ -16,6 +16,7 @@ import {
   deriveModelInfo,
   describeModel,
   extrasFallbackNotice,
+  highContextNotice,
   hubBaseUrlOf,
   isReasoningModelId,
   outputLimitNotice,
@@ -74,6 +75,14 @@ test("the gemma-4 and KAT fixtures keep the window only in text_config, the othe
 
 test("a valid text_config value wins over a valid top-level one", () => {
   assert.equal(contextWindowOf({ max_position_embeddings: 4096, text_config: { max_position_embeddings: 8192 } }), 8192);
+});
+
+test("contextWindowOf checks text_config, llm_config, language_config, then top-level max_position_embeddings, n_positions, max_seq_len", () => {
+  assert.equal(contextWindowOf({ llm_config: { max_position_embeddings: 12000 }, max_position_embeddings: 4096 }), 12000);
+  assert.equal(contextWindowOf({ language_config: { max_position_embeddings: 16000 }, n_positions: 4096 }), 16000);
+  assert.equal(contextWindowOf({ n_positions: 2048, max_seq_len: 1024 }), 2048);
+  assert.equal(contextWindowOf({ max_seq_len: 1024 }), 1024);
+  assert.equal(contextWindowOf({ text_config: { max_position_embeddings: 8192 }, llm_config: { max_position_embeddings: 4096 } }), 8192);
 });
 
 test("an invalid nested value falls through to a valid top-level one, and two invalid values give nothing", () => {
@@ -200,7 +209,6 @@ test("an id that is not a repository id or a path is rejected before the file sy
     "a/b/c",
     "",
     "-x",
-    "~/x",
     " a/b",
     "a b/c",
     "a/b\u0000",
@@ -333,6 +341,44 @@ test("a ./ path and a ../ path are resolved against the reader's working directo
   assert.equal(contextWindowOf(here.config), 1111);
   assert.ok(above.ok);
   assert.equal(contextWindowOf(above.config), 2222);
+});
+
+test("~ and ~/ paths are resolved against options.home, and readOptions.cwd overrides options.cwd", async (t) => {
+  const root = tempDir(t);
+  const home = join(root, "home");
+  const cwd1 = join(root, "cwd1");
+  const cwd2 = join(root, "cwd2");
+  mkdirSync(join(home, "models", "m"), { recursive: true });
+  mkdirSync(join(cwd1, "m"), { recursive: true });
+  mkdirSync(join(cwd2, "m"), { recursive: true });
+  writeFileSync(join(home, "config.json"), JSON.stringify({ max_position_embeddings: 1000 }));
+  writeFileSync(join(home, "models", "m", "config.json"), JSON.stringify({ max_position_embeddings: 2000 }));
+  writeFileSync(join(cwd1, "m", "config.json"), JSON.stringify({ max_position_embeddings: 3000 }));
+  writeFileSync(join(cwd2, "m", "config.json"), JSON.stringify({ max_position_embeddings: 4000 }));
+
+  const reader = createModelConfigReader({ cacheRoot: join(root, "no-such-cache"), cwd: cwd1, home });
+  const tildeOnly = await reader("~", { hub: false });
+  const tildeSub = await reader("~/models/m", { hub: false });
+  const rel1 = await reader("./m", { hub: false });
+  const rel2 = await reader("./m", { hub: false, cwd: cwd2 });
+
+  assert.ok(tildeOnly.ok && contextWindowOf(tildeOnly.config) === 1000);
+  assert.ok(tildeSub.ok && contextWindowOf(tildeSub.config) === 2000);
+  assert.ok(rel1.ok && contextWindowOf(rel1.config) === 3000);
+  assert.ok(rel2.ok && contextWindowOf(rel2.config) === 4000);
+});
+
+test("when options.cacheRoot and HF_HUB_CACHE are unset, createModelConfigReader also checks the standard Hugging Face cache", async (t) => {
+  const root = tempDir(t);
+  const home = join(root, "home");
+  const stdHub = join(home, ".cache", "huggingface", "hub");
+  writeHfCache(stdHub, "org/std-cached", { max_position_embeddings: 32768 });
+
+  const reader = createModelConfigReader({ home, env: {} });
+  const read = await reader("org/std-cached", { hub: false });
+  assert.ok(read.ok);
+  assert.equal(read.source, "cache");
+  assert.equal(contextWindowOf(read.config), 32768);
 });
 
 test("a local config.json that is a symlink to a file elsewhere is read, and none of its text reaches the derived record", async (t) => {
@@ -470,14 +516,15 @@ test("the id rule matches whole tokens of the last path segment only", () => {
   assert.equal(isReasoningModelId("C:\\models\\QwQ-32B"), true);
 });
 
-test("the curated token list is exactly r1, qwq, thinking, reasoning, reasoner and magistral", () => {
-  assert.deepEqual([...REASONING_NAME_TOKENS], ["r1", "qwq", "thinking", "reasoning", "reasoner", "magistral"]);
+test("the curated token list is exactly r1, qwq, thinking, reasoning, reasoner, magistral and deepseekr1", () => {
+  assert.deepEqual([...REASONING_NAME_TOKENS], ["r1", "qwq", "thinking", "reasoning", "reasoner", "magistral", "deepseekr1"]);
+  assert.equal(isReasoningModelId("org/DeepSeekR1-Distill"), true);
 });
 
-test("the preset flag decides for every preset id: true for the R1 distill only, source preset for all five", () => {
+test("the preset flag decides for every preset id, source preset for all five", () => {
   for (const preset of MODEL_PRESETS) {
     const info = deriveModelInfo({ id: preset.modelId });
-    assert.equal(info.reasoning, preset.key === "deepseek_r1_1_5b", preset.key);
+    assert.equal(info.reasoning, preset.reasoning, preset.key);
     assert.equal(info.reasoningSource, "preset", preset.key);
   }
 });
@@ -510,12 +557,12 @@ test("the chat template is not an input: a config that mentions thinking changes
   assert.equal(real.reasoning, false);
 });
 
-test("the output limit default through deriveModelInfo: 32768 for the R1 distill, 8192 for the plain presets", () => {
+test("the output limit default through deriveModelInfo: 32768 for R1 and Gemma 4, 16384 for SmolLM3, 8192 for plain presets", () => {
   const table: Array<[string, string, number]> = [
     [R1_ID, "deepseek-r1-distill-qwen-1.5b-4bit", 32768],
     [MODEL_PRESETS[3].modelId, "qwen3-4b-instruct-2507-4bit", 8192],
-    [MODEL_PRESETS.find((p) => p.key === "smollm3_3b")!.modelId, "smollm3-3b-4bit", 8192],
-    [MODEL_PRESETS.find((p) => p.key === "gemma4_e2b")!.modelId, "gemma-4-e2b-it-4bit", 8192],
+    [MODEL_PRESETS.find((p) => p.key === "smollm3_3b")!.modelId, "smollm3-3b-4bit", 16384],
+    [MODEL_PRESETS.find((p) => p.key === "gemma4_e2b")!.modelId, "gemma-4-e2b-it-4bit", 32768],
   ];
   for (const [id, fixture, expected] of table) {
     const info = deriveModelInfo({ id, config: windowOfFixture(fixture) });
@@ -1152,4 +1199,29 @@ test("outputLimitNotice cleans, redacts and clips the source text", () => {
   const part = /^sampling\.maxTokens 16384 is above the output limit pi is told about, 8192 \((.*)\); pi sizes its context for 8192\. /.exec(text);
   assert.ok(part, `unexpected shape: ${text}`);
   assert.ok(part[1].length > 0 && part[1].length <= 80, `the source is clipped to 80 characters: ${part[1].length}`);
+});
+
+test("deriveModelInfo clamps limits.maxTokens below contextWindow when contextWindow > 1", () => {
+  const info = deriveModelInfo({
+    id: "org/m",
+    config: readableConfig(4096),
+    limits: { maxTokens: { value: 4096, label: "profile p" } },
+  });
+  assert.equal(info.maxTokens, 4095);
+});
+
+test("highContextNotice warns for >= 65536 from config.json without memory limit, and stays silent otherwise", () => {
+  const large = deriveModelInfo({ id: "org/m", config: readableConfig(65536) });
+  assert.ok(highContextNotice(large, false)?.includes("65536"));
+  assert.equal(highContextNotice(large, true), undefined);
+
+  const small = deriveModelInfo({ id: "org/m", config: readableConfig(32768) });
+  assert.equal(highContextNotice(small, false), undefined);
+
+  const fallback = deriveModelInfo({ id: "org/m" });
+  assert.equal(highContextNotice({ ...fallback, contextWindow: 65536 }, false), undefined);
+
+  for (const src of ["profile p", "global", "project"]) {
+    assert.equal(highContextNotice({ ...large, contextSource: src }, false), undefined);
+  }
 });

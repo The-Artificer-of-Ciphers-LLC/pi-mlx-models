@@ -410,7 +410,7 @@ for (const [label, chunks] of [
     assertBindFailureMessage(failure);
     assert.equal(proc.killed, "SIGTERM");
     assert.equal(server.running, false);
-    assert.equal(events.filter((e) => e === "exited").length, 1, "exited is emitted exactly once");
+    assert.equal(events.filter((e) => e === "exited").length, 0, "exited is suppressed when c.fatal triggered the kill");
   });
 }
 
@@ -813,6 +813,11 @@ test("health and warm-up poll responses have their bodies released", async () =>
   const tracked = (status: number) => {
     responses += 1;
     const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([123, 125]));
+        controller.close();
+        released += 1;
+      },
       cancel() {
         released += 1;
       },
@@ -855,4 +860,119 @@ test("buildServerArgs appends extras last and changes nothing before them", () =
   const plain = buildServerArgs("m", { host: "127.0.0.1", port: 8080 });
   const extended = buildServerArgs("m", { host: "127.0.0.1", port: 8080 }, ["--log-level=DEBUG"]);
   assert.deepEqual(extended, [...plain, "--log-level=DEBUG"]);
+});
+
+test("after ready, stderr bind-failure text and download lines are ignored", async () => {
+  const events: ServerEvent[] = [];
+  const { host, procs } = makeHost();
+  const server = createMlxServer({ ...opts, host });
+  await server.start("m", (e) => events.push(e));
+
+  const proc = procs[0];
+  proc.stderr.emit("data", "Fetching 1 files: 10% 1/10\n");
+  proc.stderr.emit("data", "OSError: [Errno 48] Address already in use\n");
+  await tick();
+
+  assert.equal(proc.killed, undefined, "must not kill after ready");
+  assert.equal(server.running, true);
+  assert.ok(!events.some((e) => e.type === "downloading"), "must not emit downloading after ready");
+});
+
+test("unexpected exit after ready emits code, signal and detail including signal name", async () => {
+  const events: ServerEvent[] = [];
+  const { host, procs } = makeHost();
+  const server = createMlxServer({ ...opts, host });
+  await server.start("m", (e) => events.push(e));
+
+  const proc = procs[0];
+  proc.stderr.emit("data", "worker segfaulted\n");
+  proc.emit("exit", null, "SIGSEGV");
+  proc.emit("close", null);
+  await tick();
+
+  const exited = events.find((e): e is Extract<ServerEvent, { type: "exited" }> => e.type === "exited");
+  assert.ok(exited, "exited event must be emitted");
+  assert.equal(exited.code, null);
+  assert.equal(exited.signal, "SIGSEGV");
+  assert.match(exited.detail ?? "", /signal SIGSEGV/);
+  assert.match(exited.detail ?? "", /worker segfaulted/);
+});
+
+test("warm-up treats HTTP 503 as retryable and includes warmupAdapters when provided", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  let warmupCalls = 0;
+  const { host } = makeHost({
+    fetch: async (url, init) => {
+      if (String(url).endsWith("/models")) return new Response("{}", { status: 200 });
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      warmupCalls += 1;
+      return new Response(warmupCalls < 3 ? "loading" : "ok", { status: warmupCalls < 3 ? 503 : 200 });
+    },
+  });
+  const server = createMlxServer({ ...opts, host });
+  await server.start("m", undefined, {
+    address: { host: "127.0.0.1", port: 54321 },
+    baseUrl: "http://127.0.0.1:54321/v1",
+    extraArgs: [],
+    warmupAdapters: "/path/to/adapters",
+  });
+  assert.equal(warmupCalls, 3);
+  assert.equal(bodies[0].adapters, "/path/to/adapters");
+});
+
+test("defaultBaseUrl derives from options.address when options.baseUrl is omitted", async () => {
+  const seenUrls: string[] = [];
+  const { host } = makeHost({
+    fetch: async (url) => {
+      seenUrls.push(String(url));
+      return new Response("{}", { status: 200 });
+    },
+  });
+  const server = createMlxServer({ healthPollMs: 0, warmupPollMs: 0, address: { host: "0.0.0.0", port: 9123 }, host });
+  await server.start("m");
+  assert.ok(seenUrls.some((u) => u.startsWith("http://127.0.0.1:9123/v1/")));
+});
+
+test("stop accepts a custom killWaitMs option", async () => {
+  const sleeps: number[] = [];
+  const { host } = makeHost({
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+  });
+  const server = createMlxServer({ ...opts, host, killWaitMs: 5000 });
+  await server.start("m");
+  await server.stop({ killWaitMs: 1234 });
+  assert.ok(sleeps.includes(1234), `expected 1234 in ${JSON.stringify(sleeps)}`);
+});
+
+test("createSystemHost sanitizes PYTHONPATH/PYTHONHOME and sets PYTHONUNBUFFERED/PYTHONNOUSERSITE", () => {
+  const prev = { PYTHONPATH: process.env.PYTHONPATH, PYTHONHOME: process.env.PYTHONHOME };
+  process.env.PYTHONPATH = "/evil";
+  process.env.PYTHONHOME = "/evil-home";
+  try {
+    const sys = createSystemHost({
+      command: process.execPath,
+      buildArgs: () => [
+        "-e",
+        "process.stdout.write(JSON.stringify({ pp: process.env.PYTHONPATH ?? null, ph: process.env.PYTHONHOME ?? null, tc: process.env.TRANSFORMERS_CACHE ?? null, nu: process.env.PYTHONNOUSERSITE, ub: process.env.PYTHONUNBUFFERED }))",
+      ],
+    });
+    const proc = sys.spawn("m", { host: "127.0.0.1", port: 8080 });
+    return new Promise<void>((resolve, reject) => {
+      let out = "";
+      proc.stdout?.on("data", (d) => (out += d.toString()));
+      proc.on("error", reject);
+      proc.on("close", () => {
+        const env = JSON.parse(out);
+        assert.deepEqual(env, { pp: null, ph: null, tc: null, nu: "1", ub: "1" });
+        resolve();
+      });
+    });
+  } finally {
+    if (prev.PYTHONPATH === undefined) delete process.env.PYTHONPATH;
+    else process.env.PYTHONPATH = prev.PYTHONPATH;
+    if (prev.PYTHONHOME === undefined) delete process.env.PYTHONHOME;
+    else process.env.PYTHONHOME = prev.PYTHONHOME;
+  }
 });

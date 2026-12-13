@@ -5,10 +5,11 @@ import { createServer, type Server } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { streamSimple as streamSimpleOpenAICompletions } from "@earendil-works/pi-ai/api/openai-completions";
 import { PROVIDER_ID } from "./config.js";
 import { ACTION, MENU, NEW_ENTRY, NEW_PROFILE, PROFILE_ACTION } from "./configmenu.js";
 import type { ProbeResult } from "./flagprobe.js";
-import { createExtension } from "./index.js";
+import extensionFactory, { createExtension } from "./index.js";
 import { createModelConfigReader, type ReadModelConfig } from "./modelinfo.js";
 import { MODEL_PRESETS } from "./presets.js";
 import { createMlxServer, createSystemHost, type ServerHost } from "./server.js";
@@ -28,6 +29,7 @@ import {
   stubArgs,
   writeHfCache,
   type CtxOptions,
+  type StubMode,
 } from "./testkit.js";
 
 /**
@@ -56,6 +58,10 @@ interface HarnessExtras {
   dir?: string;
   /** What the ctx's select dialog answers, so a menu can be scripted (see `scriptSelect`); default is the first option. */
   select?: (options: string[], title: string) => string | undefined;
+  /** STUB_MODE for the stub server process (defaults to "ok"). */
+  stubMode?: StubMode;
+  /** Override shutdownWaitMs for createExtension (defaults to 1000 in harness). */
+  shutdownWaitMs?: number;
 }
 
 async function harness(
@@ -73,7 +79,7 @@ async function harness(
   const base = createSystemHost({
     command: process.execPath,
     buildArgs: stubArgs,
-    env: { STUB_MODE: "ok", STUB_ARGV_FILE: argvFile, STUB_REQUEST_FILE: requestFile },
+    env: { STUB_MODE: extras.stubMode ?? "ok", STUB_ARGV_FILE: argvFile, STUB_REQUEST_FILE: requestFile },
   });
   const children: ChildProcess[] = [];
   const host: ServerHost = {
@@ -109,7 +115,7 @@ async function harness(
     trackBackground: (work) => {
       background.push(work);
     },
-    shutdownWaitMs: 1000,
+    shutdownWaitMs: extras.shutdownWaitMs ?? 1000,
   });
   const fakePi = makeFakePi();
   const fakeCtx = makeCtx(extras.select, ctxOptions);
@@ -242,6 +248,14 @@ test("an unreadable config.json through the real reader gives the fallback windo
 
 const R1_DISTILL = MODEL_PRESETS[0];
 
+const MLX_LM_COMPAT = {
+  supportsDeveloperRole: false,
+  supportsReasoningEffort: false,
+  supportsStore: false,
+  supportsLongCacheRetention: false,
+  maxTokensField: "max_tokens",
+};
+
 test("starting the DeepSeek-R1 distill preset registers a reasoning model with the compat flags and a 32768 output limit", { timeout: 30_000 }, async (t) => {
   const cacheRoot = mkdtempSync(join(tmpdir(), "pi-mlx-hf-"));
   t.after(() => rmSync(cacheRoot, { recursive: true, force: true }));
@@ -259,7 +273,7 @@ test("starting the DeepSeek-R1 distill preset registers a reasoning model with t
   assert.equal(models[0].contextWindow, 131072);
   assert.equal(models[0].maxTokens, 32768);
   assert.deepEqual(models[0].input, ["text"]);
-  assert.deepEqual(models[0].compat, { supportsDeveloperRole: false, supportsReasoningEffort: false });
+  assert.deepEqual(models[0].compat, MLX_LM_COMPAT);
   const line = h.notes.find((n) => n.message.startsWith("model: "));
   assert.ok(line, "the start shows a model line");
   assert.ok(line.message.includes("max output 32768 (default)"), line.message);
@@ -267,7 +281,7 @@ test("starting the DeepSeek-R1 distill preset registers a reasoning model with t
   await h.stop();
 });
 
-test("starting the Qwen3 preset registers a plain text-only model with 8192 and no compat property", { timeout: 30_000 }, async (t) => {
+test("starting the Qwen3 preset registers a plain text-only model with 8192 and mlx-lm compat", { timeout: 30_000 }, async (t) => {
   const cacheRoot = mkdtempSync(join(tmpdir(), "pi-mlx-hf-"));
   t.after(() => rmSync(cacheRoot, { recursive: true, force: true }));
   writeHfCache(cacheRoot, QWEN.modelId, hfFixture("qwen3-4b-instruct-2507-4bit"));
@@ -282,7 +296,7 @@ test("starting the Qwen3 preset registers a plain text-only model with 8192 and 
   assert.equal(models[0].reasoning, false);
   assert.equal(models[0].maxTokens, 8192);
   assert.deepEqual(models[0].input, ["text"]);
-  assert.equal("compat" in models[0], false);
+  assert.deepEqual(models[0].compat, MLX_LM_COMPAT);
   const line = h.notes.find((n) => n.message.startsWith("model: "));
   assert.ok(line, "the start shows a model line");
   assert.ok(line.message.includes("reasoning no (preset)"), line.message);
@@ -319,7 +333,7 @@ test("a KAT-Coder profile with limits.reasoning and limits.maxTokens registers a
   assert.equal(models[0].reasoning, true);
   assert.equal(models[0].maxTokens, 16384);
   assert.deepEqual(models[0].input, ["text"]);
-  assert.deepEqual(models[0].compat, { supportsDeveloperRole: false, supportsReasoningEffort: false });
+  assert.deepEqual(models[0].compat, MLX_LM_COMPAT);
   const line = h.notes.find((n) => n.message.startsWith("model: "));
   assert.ok(line, "the start shows a model line");
   assert.ok(line.message.includes("max output 16384 (profile think)"), line.message);
@@ -1389,7 +1403,7 @@ test("accept 4 (criterion 4): enable_thinking false leaves one source of templat
 
 const SMOLLM3 = MODEL_PRESETS[4];
 const GEMMA4 = MODEL_PRESETS[1];
-const COMPAT = { supportsDeveloperRole: false, supportsReasoningEffort: false };
+const COMPAT = MLX_LM_COMPAT;
 const OTHER_ID = "org/other";
 
 /** A harness over the real reader on a temporary Hugging Face cache holding the given fixtures; no host can be reached. */
@@ -1419,20 +1433,20 @@ test("phase 5 criterion 1: the Qwen3, SmolLM3 and gemma-4 presets register the w
   ]);
 
   const expected = [
-    { key: "qwen3_4b", id: QWEN.modelId, window: 262144 },
-    { key: "smollm3_3b", id: SMOLLM3.modelId, window: 65536 },
-    { key: "gemma4_e2b", id: GEMMA4.modelId, window: 131072 },
+    { key: "qwen3_4b", id: QWEN.modelId, window: 262144, reasoning: false, maxTokens: 8192 },
+    { key: "smollm3_3b", id: SMOLLM3.modelId, window: 65536, reasoning: true, maxTokens: 16384 },
+    { key: "gemma4_e2b", id: GEMMA4.modelId, window: 131072, reasoning: true, maxTokens: 32768 },
   ];
-  for (const { key, id, window } of expected) {
+  for (const { key, id, window, reasoning, maxTokens } of expected) {
     await h.start(key);
     const models = registered(h);
     assert.equal(models.length, 1, key);
     assert.equal(models[0].id, id, key);
     assert.equal(models[0].contextWindow, window, key);
-    assert.equal(models[0].reasoning, false, key);
+    assert.equal(models[0].reasoning, reasoning, key);
     assert.deepEqual(models[0].input, ["text"], key);
-    assert.equal(models[0].maxTokens, 8192, key);
-    assert.equal("compat" in models[0], false, key);
+    assert.equal(models[0].maxTokens, maxTokens, key);
+    assert.deepEqual(models[0].compat, COMPAT, key);
   }
   assert.deepEqual(warningsOf(h.notes), [], "a cached config.json needs no warning");
   assert.deepEqual(h.notes.filter((n) => n.type === "error"), []);
@@ -1463,7 +1477,7 @@ test("phase 5 criterion 2: the R1 distill is a reasoning model, text-only models
   assert.equal(models.length, 1);
   assert.equal(models[0].id, R1_DISTILL.modelId);
   assert.equal(models[0].reasoning, false, "the profile switches reasoning off over the preset");
-  assert.equal("compat" in models[0], false);
+  assert.deepEqual(models[0].compat, COMPAT);
   assert.deepEqual(models[0].input, ["text", "image"], "the profile opts in to images");
   assert.equal(models[0].maxTokens, 8192, "the default output limit follows the final reasoning flag");
 
@@ -1737,7 +1751,9 @@ test("mlx-status e2e crash: after the child is killed from outside the status is
   const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
   child.kill("SIGKILL");
   await exited;
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 30 && !h.notes.some((n) => n.message.includes("MLX server exited unexpectedly")); i += 1) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
 
   const before = h.notes.length;
   await h.status();
@@ -2133,4 +2149,157 @@ test("daily-driver auto-start and the empty case: nothing remembered does nothin
   assert.equal(existsSync(off.argvFile), false, "no child was started");
   assert.equal(off.setModelCalls.length, 0);
   assert.equal(readFileSync(lastRecordPath(fresh), "utf8"), record);
+});
+
+// ---- Integration & stability E2E tests ----
+
+test("session_shutdown against STUB_MODE=ignore-term kills the child and releases the port", { timeout: 30_000 }, async (t) => {
+  const port = await freePort();
+  const h = await harness(t, {}, {}, ALL_SUPPORTED, { stubMode: "ignore-term", shutdownWaitMs: 8000 });
+  h.writeConfig({ server: { port } });
+
+  await h.start("qwen3_4b");
+  assert.equal(await connectRefused(port), false, "premise: stub server is listening");
+
+  await h.shutdown();
+
+  assert.equal(await connectRefused(port), true, "child was force-killed after killWaitMs and port is released");
+  assert.deepEqual(h.providerCalls.at(-1)?.config.models, []);
+});
+
+test("zombie server (STUB_MODE=zombie) is detected as unhealthy (down / 503) by /mlx-status", { timeout: 30_000 }, async (t) => {
+  const port = await freePort();
+  const h = await harness(t, {}, {}, ALL_SUPPORTED, { stubMode: "zombie" });
+  h.writeConfig({ server: { port } });
+
+  await h.start("qwen3_4b");
+  await h.status();
+
+  const statusNote = h.notes.at(-1)?.message ?? "";
+  assert.match(statusNote, /status: down \(generation worker died \(\/health returned 503\); run \/mlx-restart\)/);
+  await h.stop();
+});
+
+test("post-ready SIGKILL crash sends error notification, clears registered models, and recovers via /mlx-restart", { timeout: 30_000 }, async (t) => {
+  const port = await freePort();
+  const h = await harness(t, {}, {});
+  h.writeConfig({ server: { port } });
+
+  await h.start("qwen3_4b");
+  assert.equal(h.providerCalls.at(-1)?.config.models.length, 1);
+  const child = h.children[0];
+  assert.ok(child);
+
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  child.kill("SIGKILL");
+  await exited;
+  for (let i = 0; i < 30 && h.providerCalls.at(-1)?.config.models.length !== 0; i += 1) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  assert.ok(
+    h.notes.some((n) => n.type === "error" && n.message.includes("MLX server exited unexpectedly")),
+    "post-ready crash notifies user",
+  );
+  assert.deepEqual(h.providerCalls.at(-1)?.config.models, [], "dead models are cleared from Pi");
+  assert.equal(await connectRefused(port), true);
+
+  await h.restart();
+  assert.equal(h.children.length, 2, "a new server process was spawned");
+  assert.equal(h.providerCalls.at(-1)?.config.models.length, 1);
+  assert.equal(await connectRefused(port), false);
+  await h.stop();
+});
+
+test("per-session factory isolation: default(pi1) vs default(pi2) do not share state or shownWarnings", { timeout: 30_000 }, async (t) => {
+  const prevPort = process.env.PI_MLX_MODELS_PORT;
+  process.env.PI_MLX_MODELS_PORT = "not-a-port";
+  t.after(() => {
+    if (prevPort === undefined) delete process.env.PI_MLX_MODELS_PORT;
+    else process.env.PI_MLX_MODELS_PORT = prevPort;
+  });
+
+  const cwd = mkdtempSync(join(tmpdir(), "pi-mlx-iso-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+
+  const pi1 = makeFakePi();
+  const pi2 = makeFakePi();
+  await extensionFactory(pi1.pi as any);
+  await extensionFactory(pi2.pi as any);
+
+  assert.notEqual(pi1.commands.get("mlx-start"), pi2.commands.get("mlx-start"));
+  assert.notEqual(pi1.handlers.get("before_provider_request"), pi2.handlers.get("before_provider_request"));
+
+  const ctx1 = makeCtx(undefined, { cwd });
+  const ctx2 = makeCtx(undefined, { cwd });
+  await pi1.commands.get("mlx-start")!("qwen3_4b --port notanumber", ctx1.ctx);
+  await pi1.commands.get("mlx-start")!("qwen3_4b --port notanumber", ctx1.ctx);
+  await pi2.commands.get("mlx-start")!("qwen3_4b --port notanumber", ctx2.ctx);
+
+  assert.equal(ctx1.notes.filter((n) => n.type === "warning").length, 1, "pi1 shows warning once");
+  assert.equal(ctx2.notes.filter((n) => n.type === "warning").length, 1, "pi2 has its own shownWarnings set");
+});
+
+test("real pi-ai openai-completions payload shape through before_provider_request + applyRequestOverrides", { timeout: 30_000 }, async (t) => {
+  const port = await freePort();
+  const h = await harness(t, {}, {});
+  h.writeConfig({
+    server: { port },
+    model: { adapterPath: "/tmp/test-adapter" },
+    models: {
+      deepseek_r1_1_5b: {
+        profiles: {
+          custom: {
+            sampling: { maxTokens: 1024, presencePenalty: 0.6 },
+          },
+        },
+      },
+    },
+  });
+
+  await h.start("deepseek_r1_1_5b --profile custom");
+  const registeredModel = h.providerCalls.at(-1)?.config.models[0];
+  const baseUrl = lastBaseUrl(h.providerCalls);
+  const piModel = {
+    ...registeredModel,
+    api: "openai-completions",
+    provider: PROVIDER_ID,
+    baseUrl,
+  };
+
+  let captured: Record<string, unknown> | undefined;
+  const abortController = new AbortController();
+  const eventStream = streamSimpleOpenAICompletions(
+    piModel,
+    {
+      messages: [
+        { role: "system", content: "You are helpful.", timestamp: Date.now() },
+        { role: "user", content: "hi", timestamp: Date.now() },
+      ],
+    } as any,
+    {
+      apiKey: "DUMMY",
+      maxTokens: 2048,
+      signal: abortController.signal,
+      onPayload: async (params: unknown) => {
+        const rewritten = await h.runHook(params, PROVIDER_ID, piModel.id);
+        captured = (rewritten ?? params) as Record<string, unknown>;
+        abortController.abort();
+        return captured;
+      },
+    },
+  );
+  for await (const _ev of eventStream) {
+    // drain until aborted
+  }
+
+  assert.ok(captured, "onPayload captured the pi-ai payload");
+  assert.equal(captured.max_tokens, 1024);
+  assert.equal("max_completion_tokens" in captured, false);
+  assert.equal(captured.adapters, "/tmp/test-adapter");
+  assert.equal(captured.presence_penalty, 0.6);
+  assert.equal("store" in captured, false);
+  const messages = captured.messages as Array<{ role: string }>;
+  assert.equal(messages[0]?.role, "system", "reasoning model with supportsDeveloperRole: false uses system, not developer");
+  await h.stop();
 });

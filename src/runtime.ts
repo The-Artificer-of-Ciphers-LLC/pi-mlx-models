@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { DEFAULT_PIP_INDEX, VENV_DIR, VENV_PYTHON } from "./config.js";
 import { cleanLabel, clipDiagnostic } from "./diagnostic.js";
@@ -22,6 +22,7 @@ export interface RuntimeHost {
 
 export interface RunOptions {
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -98,6 +99,7 @@ export function findPython(options: { candidates?: string[]; env?: NodeJS.Proces
     );
   }
   for (const c of pythonCandidates(env, options.candidates ?? PYTHON_CANDIDATES)) {
+    if ((c.includes("/") || c.includes("\\")) && !existsSync(c)) continue;
     if (probePython(c).ok) return c;
   }
   return null;
@@ -105,6 +107,14 @@ export function findPython(options: { candidates?: string[]; env?: NodeJS.Proces
 
 /** The most stderr kept for a failure message; the message shows the last 800 characters, so older output is dropped. */
 const MAX_STDERR_KEPT = 4096;
+const MAX_LINE_REMAINDER = 4096;
+const STRIPPED_PYTHON_ENV = ["PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_NO_INDEX"] as const;
+
+function sanitizedRunEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, PYTHONSAFEPATH: "1", PYTHONNOUSERSITE: "1" };
+  for (const key of STRIPPED_PYTHON_ENV) delete env[key];
+  return env;
+}
 
 /** What `run` rejects with when its `timeoutMs` ran out, so a caller can tell a slow command from a failed one. */
 export class RunTimeoutError extends Error {
@@ -118,54 +128,91 @@ export class RunTimeoutError extends Error {
 
 export function run(cmd: string, args: string[], onLine?: (line: string) => void, options: RunOptions = {}): Promise<void> {
   return new Promise((resolve, reject) => {
-    // A bounded run gets its own process group (POSIX), so the timeout can end the child and anything it started. An
+    if (options.signal?.aborted) {
+      const reason = options.signal.reason;
+      reject(reason instanceof Error ? reason : Object.assign(new Error("aborted"), { name: "AbortError" }));
+      return;
+    }
+    // A bounded run gets its own process group (POSIX), so the timeout/abort can end the child and anything it started. An
     // unbounded run (the installer) stays in the caller's group, where a Ctrl-C still reaches pip.
-    const bounded = options.timeoutMs !== undefined;
+    const bounded = options.timeoutMs !== undefined || options.signal !== undefined;
     const ownGroup = bounded && process.platform !== "win32";
-    const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], env: process.env, detached: ownGroup });
+    const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], env: sanitizedRunEnv(), detached: ownGroup });
     let err = "";
     let timer: NodeJS.Timeout | undefined;
     let settled = false;
+
+    const killTree = () => {
+      try {
+        if (ownGroup && p.pid !== undefined) process.kill(-p.pid, "SIGKILL");
+        else p.kill("SIGKILL");
+      } catch {
+        p.kill("SIGKILL");
+      }
+      p.stdout?.destroy();
+      p.stderr?.destroy();
+    };
+
+    const makeLineEmitter = () => {
+      let remainder = "";
+      return {
+        push(chunk: Buffer) {
+          if (!onLine) return;
+          remainder += chunk.toString();
+          const parts = remainder.split(/\r?\n/);
+          remainder = (parts.pop() ?? "").slice(-MAX_LINE_REMAINDER);
+          for (const line of parts) {
+            // pip output is untrusted text that ends up in the UI.
+            const t = cleanLabel(line).trim();
+            if (t) onLine(t);
+          }
+        },
+        flush() {
+          if (!onLine || !remainder) return;
+          const t = cleanLabel(remainder).trim();
+          remainder = "";
+          if (t) onLine(t);
+        },
+      };
+    };
+    const stdoutLines = makeLineEmitter();
+    const stderrLines = makeLineEmitter();
+
+    const onAbort = () => {
+      killTree();
+      settle(() => {
+        const reason = options.signal?.reason;
+        reject(reason instanceof Error ? reason : Object.assign(new Error("aborted"), { name: "AbortError" }));
+      });
+    };
+
     const settle = (finish: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
       finish();
     };
-    const handle = (chunk: Buffer) => {
-      if (!onLine) return;
-      for (const line of chunk.toString().split(/\r?\n/)) {
-        // pip output is untrusted text that ends up in the UI.
-        const t = cleanLabel(line).trim();
-        if (t) onLine(t);
-      }
-    };
-    p.stdout?.on("data", handle);
-    p.stderr?.on("data", (d) => {
+
+    p.stdout?.on("data", (d: Buffer) => stdoutLines.push(d));
+    p.stderr?.on("data", (d: Buffer) => {
       err = (err + d.toString()).slice(-MAX_STDERR_KEPT);
-      handle(d);
+      stderrLines.push(d);
     });
+    if (options.signal) options.signal.addEventListener("abort", onAbort, { once: true });
     if (options.timeoutMs !== undefined) {
       const timeoutMs = options.timeoutMs;
       timer = setTimeout(() => {
-        // The group first (the child leads it, so its id is the group id), the child alone when that is not possible.
-        try {
-          if (ownGroup && p.pid !== undefined) process.kill(-p.pid, "SIGKILL");
-          else p.kill("SIGKILL");
-        } catch {
-          p.kill("SIGKILL");
-        }
+        killTree();
         // Settled here, not on `close`: a process that left the group could still hold the pipes open.
-        settle(() => {
-          p.stdout?.destroy();
-          p.stderr?.destroy();
-          reject(new RunTimeoutError(cmd, timeoutMs));
-        });
+        settle(() => reject(new RunTimeoutError(cmd, timeoutMs)));
       }, timeoutMs);
     }
     // `close`, not `exit`: exit can fire before the last stderr chunk has been read.
     p.on("close", (code) => {
       settle(() => {
+        stdoutLines.flush();
+        stderrLines.flush();
         if (code === 0) resolve();
         else reject(new Error(clipDiagnostic(err, 800) || `${cmd} failed with exit ${code}`));
       });
@@ -213,10 +260,15 @@ export async function runtimeInstalled(host: RuntimeHost = systemHost): Promise<
 async function venvPythonMinor(host: RuntimeHost): Promise<number | null> {
   let minor: number | null = null;
   try {
-    await host.run(VENV_PYTHON, ["--version"], (line) => {
-      const m = line.match(/Python\s+3\.(\d+)/);
-      if (m && minor === null) minor = Number(m[1]);
-    });
+    await host.run(
+      VENV_PYTHON,
+      ["--version"],
+      (line) => {
+        const m = line.match(/Python\s+3\.(\d+)/);
+        if (m && minor === null) minor = Number(m[1]);
+      },
+      { timeoutMs: 10_000 },
+    );
   } catch {
     return null;
   }
@@ -268,18 +320,40 @@ export async function ensureInstalled(options: {
 
   emit({ phase: "venv", state: "active", detail: "Checking virtual environment" });
   const onVenvLine = (line: string) => emit({ phase: "venv", state: "active", detail: cleanLabel(line) });
-  if (!host.exists(VENV_PYTHON)) {
-    await host.run(py, ["-m", "venv", VENV_DIR], onVenvLine);
+  const hasVenvPython = host.exists(VENV_PYTHON);
+  if (!hasVenvPython) {
+    let venvDirExists = false;
+    try {
+      venvDirExists = existsSync(VENV_DIR) || lstatSync(VENV_PYTHON).isSymbolicLink();
+    } catch {
+      venvDirExists = existsSync(VENV_DIR);
+    }
+    await host.run(py, venvDirExists ? ["-m", "venv", "--clear", VENV_DIR] : ["-m", "venv", VENV_DIR], onVenvLine);
   } else {
     // A venv built by an older interpreter keeps that interpreter; mlx-lm cannot be installed into it.
     const minor = await venvPythonMinor(host);
-    if (minor !== null && minor < MIN_PYTHON_MINOR) {
+    if (minor === null || minor < MIN_PYTHON_MINOR) {
       emit({
         phase: "venv",
         state: "active",
-        detail: `Virtual environment uses Python 3.${minor}, older than 3.${MIN_PYTHON_MINOR}; recreating it`,
+        detail:
+          minor === null
+            ? "Virtual environment Python is unreadable; recreating it"
+            : `Virtual environment uses Python 3.${minor}, older than 3.${MIN_PYTHON_MINOR}; recreating it`,
       });
       await host.run(py, ["-m", "venv", "--clear", VENV_DIR], onVenvLine);
+    } else {
+      let pipOk = false;
+      try {
+        await host.run(VENV_PYTHON, ["-m", "pip", "--version"], undefined, { timeoutMs: 10_000 });
+        pipOk = true;
+      } catch {
+        pipOk = false;
+      }
+      if (!pipOk) {
+        emit({ phase: "venv", state: "active", detail: "Virtual environment is missing pip; recreating it" });
+        await host.run(py, ["-m", "venv", "--clear", VENV_DIR], onVenvLine);
+      }
     }
   }
   emit({ phase: "venv", state: "done", detail: "Virtual environment ready" });

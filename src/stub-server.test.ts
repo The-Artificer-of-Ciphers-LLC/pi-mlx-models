@@ -219,3 +219,63 @@ test("stub with STUB_REQUEST_FILE empty writes no file and answers as before", {
   assert.equal(body.choices.length, 1);
   assert.deepEqual(readdirSync(dir), [], "an empty STUB_REQUEST_FILE means recording is off and nothing is written");
 });
+
+test("stub ok mode answers GET /health with 200 and zombie mode answers 503", { timeout: 20_000 }, async (t) => {
+  const okPort = await freePort();
+  startStub(t, { mode: "ok", port: okPort });
+  await waitForHttp(`http://127.0.0.1:${okPort}/v1/models`);
+  const okHealth = await fetch(`http://127.0.0.1:${okPort}/health`);
+  assert.equal(okHealth.status, 200);
+  await okHealth.body?.cancel();
+
+  const zombiePort = await freePort();
+  startStub(t, { mode: "zombie", port: zombiePort });
+  await waitForHttp(`http://127.0.0.1:${zombiePort}/v1/models`);
+  const zombieHealth = await fetch(`http://127.0.0.1:${zombiePort}/health`);
+  assert.equal(zombieHealth.status, 503);
+  await zombieHealth.body?.cancel();
+});
+
+test("stub warmup-503-then-ok mode returns 503 for STUB_503_COUNT requests then 200", { timeout: 20_000 }, async (t) => {
+  const port = await freePort();
+  startStub(t, { mode: "warmup-503-then-ok", port, env: { STUB_503_COUNT: "2" } });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForHttp(`${base}/v1/models`);
+
+  const post = () =>
+    fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "stub/model", messages: [] }),
+    });
+
+  const r1 = await post();
+  assert.equal(r1.status, 503);
+  await r1.body?.cancel();
+  const r2 = await post();
+  assert.equal(r2.status, 503);
+  await r2.body?.cancel();
+  const r3 = await post();
+  assert.equal(r3.status, 200);
+  await r3.body?.cancel();
+});
+
+test("stub post-ready-stderr mode serves 200 and emits stderr after completion", { timeout: 20_000 }, async (t) => {
+  const port = await freePort();
+  const proc = startStub(t, { mode: "post-ready-stderr", port });
+  let stderr = "";
+  proc.stderr?.on("data", (d) => {
+    stderr += d.toString();
+  });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForHttp(`${base}/v1/models`);
+  const res = await fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "stub/model", messages: [] }),
+  });
+  assert.equal(res.status, 200);
+  await res.body?.cancel();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.match(stderr, /Address already in use/);
+});

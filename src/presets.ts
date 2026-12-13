@@ -9,7 +9,7 @@ export const MODEL_PRESETS = [
     key: "gemma4_e2b",
     modelId: "mlx-community/gemma-4-e2b-it-4bit",
     tags: ["writing", "summarization", "brainstorming", "general"],
-    reasoning: false,
+    reasoning: true,
   },
   {
     key: "llama3_2_3b",
@@ -27,7 +27,7 @@ export const MODEL_PRESETS = [
     key: "smollm3_3b",
     modelId: "mlx-community/SmolLM3-3B-4bit",
     tags: ["fast-chat", "quick-drafts", "classification", "extraction"],
-    reasoning: false,
+    reasoning: true,
   },
 ] as const;
 

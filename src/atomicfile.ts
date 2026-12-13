@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { closeSync, fchmodSync, fsyncSync, mkdirSync, openSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { cleanLabel, clipDiagnostic } from "./diagnostic.js";
@@ -99,7 +100,7 @@ export function writeFileAtomic(path: string, text: string, options: AtomicWrite
     // existing file of that name is never overwritten, a clash just takes the next number.
     for (let attempt = 0; fd === undefined; attempt += 1) {
       tempCounter += 1;
-      const candidate = join(directory, `${basename(target)}.${process.pid}.${tempCounter}.tmp`);
+      const candidate = join(directory, `${basename(target)}.${process.pid}.${tempCounter}.${randomBytes(6).toString("hex")}.tmp`);
       try {
         fd = openSync(candidate, "wx", mode);
         temp = candidate;
@@ -111,7 +112,11 @@ export function writeFileAtomic(path: string, text: string, options: AtomicWrite
     fchmodSync(fd, mode);
     const bytes = Buffer.from(text, "utf8");
     let written = 0;
-    while (written < bytes.length) written += writeSync(fd, bytes, written, bytes.length - written);
+    while (written < bytes.length) {
+      const n = writeSync(fd, bytes, written, bytes.length - written);
+      if (n <= 0) throw new Error("short write");
+      written += n;
+    }
     try {
       fsyncSync(fd);
     } catch {

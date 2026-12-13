@@ -114,3 +114,9 @@ test("redactIdCredentials takes time proportional to the text (T-03-23)", () => 
   for (const text of ["/".repeat(300000), "/".repeat(300000) + "@", "\\".repeat(150000), "a:" + "/".repeat(300000)]) redactIdCredentials(text);
   assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
 });
+
+test("clipDiagnostic returns empty string when max <= 0", () => {
+  assert.equal(clipDiagnostic("hello", 0), "");
+  assert.equal(clipDiagnostic("hello", -10), "");
+  assert.equal(clipDiagnostic("hello", 0, "start"), "");
+});

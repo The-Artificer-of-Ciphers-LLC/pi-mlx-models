@@ -92,7 +92,7 @@ When you are done, type:
 
 Pi says `MLX server stopped.` The model is unloaded and its port is free again.
 
-We have installed the extension, built the runtime, started a model and talked to it. To start the same model again, run `/mlx-start` and pick it again.
+We have installed the extension, built the runtime, started a model and talked to it. To start the same model again later, run `/mlx-last`.
 
 ## Where to go next
 

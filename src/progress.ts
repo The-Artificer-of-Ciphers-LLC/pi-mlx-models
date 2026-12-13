@@ -50,6 +50,7 @@ export function createProgress(
   let barProgress: number | undefined;
   let startedAt: number | null = null;
   let showElapsed = false;
+  let disposed = false;
 
   const renderWidget = () => {
     const activeIndex = steps.findIndex((s) => s.state === "active");
@@ -83,6 +84,7 @@ export function createProgress(
   };
 
   const update = (index: number, patch: Partial<StepState>) => {
+    if (disposed) return;
     if (index < 0 || index >= steps.length) return;
     steps[index] = { ...steps[index], ...patch };
     renderWidget();
@@ -104,15 +106,23 @@ export function createProgress(
   return {
     update,
     activate(index, detail) {
+      if (disposed) return;
       steps.forEach((s, i) => {
         if (i < index && s.state !== "done") s.state = "done";
         if (i > index && s.state === "active") s.state = "pending";
       });
       update(index, { state: "active", detail });
     },
-    done: (index, detail) => update(index, { state: "done", detail, progress: 1 }),
-    fail: (index, detail) => update(index, { state: "error", detail }),
+    done: (index, detail) => {
+      if (disposed) return;
+      update(index, { state: "done", detail, progress: 1 });
+    },
+    fail: (index, detail) => {
+      if (disposed) return;
+      update(index, { state: "error", detail });
+    },
     status(text, statusOptions = {}) {
+      if (disposed) return;
       const elapsedWanted = statusOptions.showElapsed ?? false;
       if (label !== text || showElapsed !== elapsedWanted || startedAt == null) startedAt = Date.now();
       label = text;
@@ -130,6 +140,7 @@ export function createProgress(
     },
     stop,
     clear() {
+      disposed = true;
       stop();
       ui.setWidget(options.widgetId, undefined);
     },

@@ -190,9 +190,10 @@ function checkBaseUrl(value: unknown): CheckResult {
 }
 
 function checkModel(value: unknown): CheckResult {
-  if (typeof value !== "string") return bad;
-  const trimmed = value.trim();
-  return trimmed ? ok(trimmed) : bad;
+  const checked = checkOneLineText(value);
+  if (!checked.ok) return bad;
+  const text = checked.value as string;
+  return text.startsWith("-") ? bad : ok(text);
 }
 
 /** One allowed origin: not empty, and no comma (the list separator) or whitespace, so it stays one list entry. */
@@ -363,7 +364,10 @@ function checkPipIndex(value: unknown): CheckResult {
 }
 
 const checkDraftTokens = checkIntegerAtLeast(1);
-const checkKvBits = checkIntegerRange(2, 8);
+const KV_BITS_VALUES = new Set([2, 3, 4, 5, 6, 8]);
+const checkKvBits = (value: unknown): CheckResult => (typeof value === "number" && KV_BITS_VALUES.has(value) ? ok(value) : bad);
+const KV_GROUP_SIZES = new Set([32, 64, 128]);
+const checkKvGroupSize = (value: unknown): CheckResult => (typeof value === "number" && KV_GROUP_SIZES.has(value) ? ok(value) : bad);
 
 /** The most the extension will place in one argv element for the template (T-02-21). */
 const MAX_TEMPLATE_BYTES = 64 * 1024;
@@ -406,11 +410,19 @@ function sanitizeJson(value: unknown, depth: number): Sanitized {
   return { ok: true, value: result };
 }
 
+/** Top-level keys in `chatTemplateArgs` that mlx-lm owns or reserves on each request. */
+const RESERVED_TEMPLATE_ARGS = new Set(["tools", "tokenize", "add_generation_prompt"]);
+
 /** The chat template arguments as a JSON object, checked and copied; the serialized text is bounded. */
 function checkTemplateArgs(value: unknown): CheckResult {
   if (!isPlainObject(value)) return bad;
   const copy = sanitizeJson(value, 0);
   if (!copy.ok) return { ok: false, problem: copy.problem };
+  for (const key of Object.keys(copy.value as SettingObject)) {
+    if (RESERVED_TEMPLATE_ARGS.has(key)) {
+      return { ok: false, problem: PHRASES.reservedTemplateArg(key) };
+    }
+  }
   if (Buffer.byteLength(JSON.stringify(copy.value)) > MAX_TEMPLATE_ARGS_BYTES) return { ok: false, problem: PHRASES.argsTooLarge };
   return ok(copy.value as SettingObject);
 }
@@ -453,6 +465,7 @@ const PHRASES = {
   numberAboveZero: (shown: string) => `${shown} is not a number above 0`,
   numberAboveZeroAtMostOne: (shown: string) => `${shown} is not a number above 0 and at most 1`,
   numberZeroToOne: (shown: string) => `${shown} is not a number from 0 to 1`,
+  numberRange: (min: number, max: number) => (shown: string) => `${shown} is not a number from ${min} to ${max}`,
   integer: (shown: string) => `${shown} is not an integer`,
   stop: (shown: string) =>
     `${shown} must be a non-empty string or a list of 1 to ${MAX_STOP_STRINGS} non-empty strings of at most ${MAX_STOP_LENGTH} characters`,
@@ -467,6 +480,7 @@ const PHRASES = {
   path: (shown: string) => `${shown} must be a non-empty path`,
   jsonText: (shown: string) => `${shown} is not valid JSON; give a JSON object`,
   forbiddenKey: (key: string) => (shown: string) => `${shown} contains the key ${showKey(key)}, which is not allowed`,
+  reservedTemplateArg: (key: string) => (shown: string) => `${shown} sets reserved key ${showKey(key)}`,
   argsTooLarge: (shown: string) => `${shown} is larger than 16 KiB`,
   pin: (shown: string) => `${shown} must be "latest" or an exact version such as 0.32.2`,
   pipIndex: (shown: string) => `${shown} must be an https URL without credentials or spaces (http only for a loopback host)`,
@@ -588,20 +602,28 @@ export const SETTINGS: readonly SettingDef[] = [
     problem: (shown) => `${shown} is not an integer number of bytes of at least 1, for example 8589934592 for 8 GiB`,
   }),
   {
-    // KV cache quantization. The range is the one locked in D-11; MLX itself rejects 7, and mlx-lm's own error
-    // comes through if a value it cannot do is passed. Server-wide, not per model (D-13).
+    // KV cache quantization. MLX supports 2, 3, 4, 5, 6 and 8 bits (not 7). Server-wide, not per model (D-13).
     path: "server.kvBits",
     kind: "integer",
-    expected: "an integer from 2 to 8 (MLX itself does not support 7)",
+    expected: "one of 2, 3, 4, 5, 6, 8",
     check: checkKvBits,
-    problem: PHRASES.integerRange(2, 8),
+    problem: PHRASES.oneOf(["2", "3", "4", "5", "6", "8"]),
     parseText: parseDigits(checkKvBits),
     cli: "--kv-bits",
     mlxFlag: "--kv-bits",
     emit: valued("--kv-bits"),
   },
-  // The bounds below are sanity bounds only (D-17); the limits MLX enforces are in the wording.
-  integerFlagRow("kvGroupSize", "--kv-group-size", { expected: "an integer of at least 1 (MLX supports 32, 64 and 128)" }),
+  {
+    path: "server.kvGroupSize",
+    kind: "integer",
+    expected: "one of 32, 64, 128",
+    check: checkKvGroupSize,
+    problem: PHRASES.oneOf(["32", "64", "128"]),
+    parseText: parseDigits(checkKvGroupSize),
+    cli: "--kv-group-size",
+    mlxFlag: "--kv-group-size",
+    emit: valued("--kv-group-size"),
+  },
   integerFlagRow("quantizedKvStart", "--quantized-kv-start", {
     min: 0,
     expected: "an integer of at least 0 (quantization starts after this many tokens)",
@@ -747,6 +769,61 @@ export const SETTINGS: readonly SettingDef[] = [
     emit: () => [],
   },
   {
+    path: "model.sampling.presencePenalty",
+    kind: "number",
+    perModel: true,
+    expected: "a number from -2 to 2",
+    check: checkNumberRange(-2, 2),
+    problem: PHRASES.numberRange(-2, 2),
+    parseText: parseNumberText(checkNumberRange(-2, 2)),
+    requestField: "presence_penalty",
+    emit: () => [],
+  },
+  {
+    path: "model.sampling.frequencyPenalty",
+    kind: "number",
+    perModel: true,
+    expected: "a number from -2 to 2",
+    check: checkNumberRange(-2, 2),
+    problem: PHRASES.numberRange(-2, 2),
+    parseText: parseNumberText(checkNumberRange(-2, 2)),
+    requestField: "frequency_penalty",
+    emit: () => [],
+  },
+  {
+    path: "model.sampling.repetitionContextSize",
+    kind: "integer",
+    perModel: true,
+    expected: "an integer of at least 1",
+    check: checkIntegerAtLeast(1),
+    problem: PHRASES.integerAtLeast(1),
+    parseText: parseDigits(checkIntegerAtLeast(1)),
+    requestField: "repetition_context_size",
+    emit: () => [],
+  },
+  {
+    path: "model.sampling.xtcProbability",
+    kind: "number",
+    perModel: true,
+    expected: "a number from 0 to 1",
+    check: checkNumberRange(0, 1),
+    problem: PHRASES.numberZeroToOne,
+    parseText: parseNumberText(checkNumberRange(0, 1)),
+    requestField: "xtc_probability",
+    emit: () => [],
+  },
+  {
+    path: "model.sampling.xtcThreshold",
+    kind: "number",
+    perModel: true,
+    expected: "a number from 0 to 1",
+    check: checkNumberRange(0, 1),
+    problem: PHRASES.numberZeroToOne,
+    parseText: parseNumberText(checkNumberRange(0, 1)),
+    requestField: "xtc_threshold",
+    emit: () => [],
+  },
+  {
     path: "model.sampling.maxTokens",
     kind: "integer",
     perModel: true,
@@ -854,7 +931,7 @@ export const SETTINGS: readonly SettingDef[] = [
   {
     path: "defaultModel",
     kind: "string",
-    expected: "a non-empty model id or preset key",
+    expected: 'a non-empty model id or preset key not starting with "-"',
     check: checkModel,
     problem: PHRASES.string,
     parseText: checkModel,
@@ -1094,9 +1171,6 @@ function samplingKeyHint(key: string): string | undefined {
  * The hint for an unknown key of the model block or of a `models` entry that is `limits`, which is written inside a
  * profile only (D-11): its normalised spelling equals `limits`. Only a fixed phrase is added to the line (T-02-27).
  */
-function limitsKeyHint(key: string): string | undefined {
-  return normalizeKey(key) === LIMITS_KEY ? ` (${LIMITS_KEY} belongs inside a profile)` : undefined;
-}
 
 const FILE_LABEL = { global:"global config.json", project: "project .pi/pi-mlx-models.json" } as const;
 
@@ -1367,7 +1441,7 @@ function readFileLayer(file: LayerFile | undefined, layer: "global" | "project",
     // the model block, the `sampling` object is.
     const row = key.includes(".") ? undefined : ROWS_BY_PATH.get(path);
     if (row === undefined) {
-      const misplaced = block === MODEL_BLOCK ? (samplingKeyHint(key) ?? limitsKeyHint(key)) : undefined;
+      const misplaced = block === MODEL_BLOCK ? samplingKeyHint(key) : undefined;
       problems.push(`${showKey(path)} (${label}): unknown key${misplaced ?? unknownKeyHint(key, block, `"${block}"`)}`);
       return;
     }
@@ -1381,6 +1455,10 @@ function readFileLayer(file: LayerFile | undefined, layer: "global" | "project",
   const considerEntry = (id: string, entry: ModelEntry, key: string, value: unknown) => {
     if (key === SAMPLING_KEY) {
       readSampling(entry.values, entryPath(id), label, value, problems);
+      return;
+    }
+    if (key === LIMITS_KEY) {
+      readLimits(entry.values, entryPath(id), label, value, problems);
       return;
     }
     if (key === DEFAULT_PROFILE_KEY) {
@@ -1405,7 +1483,7 @@ function readFileLayer(file: LayerFile | undefined, layer: "global" | "project",
     const where = `${entryPath(id)}.${showKey(key)}`;
     const row = key.includes(".") ? undefined : ROWS_BY_PATH.get(`${MODEL_BLOCK}.${key}`);
     if (row === undefined) {
-      problems.push(`${where} (${label}): unknown key${samplingKeyHint(key) ?? limitsKeyHint(key) ?? unknownKeyHint(key, MODEL_BLOCK, `a "${MODELS_KEY}" entry`)}`);
+      problems.push(`${where} (${label}): unknown key${samplingKeyHint(key) ?? unknownKeyHint(key, MODEL_BLOCK, `a "${MODELS_KEY}" entry`)}`);
       return;
     }
     const result = row.check(value);
@@ -1434,6 +1512,7 @@ function readFileLayer(file: LayerFile | undefined, layer: "global" | "project",
     } else {
       for (const [child, childValue] of Object.entries(value)) {
         if (key === MODEL_BLOCK && child === SAMPLING_KEY) readSampling(data.values, MODEL_BLOCK, label, childValue, problems);
+        else if (key === MODEL_BLOCK && child === LIMITS_KEY) readLimits(data.values, MODEL_BLOCK, label, childValue, problems);
         // A profile or a default profile in the model block would apply to every model, which D-01 does not define.
         else if (key === MODEL_BLOCK && child === PROFILES_KEY) {
           problems.push(`${MODEL_BLOCK}.${PROFILES_KEY} (${label}): profiles belong to one model; define them inside a "${MODELS_KEY}" entry`);
@@ -1863,6 +1942,7 @@ export function buildLaunch(
 
   const errors: string[] = [];
   const modelFlags: LaunchFlag[] = [];
+  let resolvedAdapterPath: string | undefined;
   for (const row of SETTINGS) {
     const hit = folded.get(row.path);
     if (row.perModel !== true || row.mlxFlag === undefined || hit === undefined || hit.value === row.default) continue;
@@ -1871,8 +1951,8 @@ export function buildLaunch(
     if (row.kind === "path") {
       const resolved = resolveUserPath(String(value), where);
       display = clipDiagnostic(cleanLabel(resolved), 200, "start");
-      // A cloned repository must not make the extension read a file elsewhere on the machine into the server's argv.
-      if (row.template === true && hit.layer === "project" && !isInsideDirectory(where.cwd, resolved)) {
+      // A cloned repository must not make the extension read a file or adapter directory elsewhere on the machine.
+      if ((row.template === true || row.path === "model.adapterPath") && hit.layer === "project" && !isInsideDirectory(where.cwd, resolved)) {
         errors.push(`${row.path} (${layerLabel(hit.layer, row)}): ${display} is outside the project directory`);
         continue;
       }
@@ -1884,6 +1964,7 @@ export function buildLaunch(
         }
         value = read.text;
       } else {
+        if (row.path === "model.adapterPath") resolvedAdapterPath = resolved;
         value = resolved;
       }
     } else if (isSettingObject(value)) {
@@ -1918,11 +1999,12 @@ export function buildLaunch(
     requestNotes.push({ field: row.requestField, display, label: sourceLabel(hit, row) });
   }
   const request: RequestOverrides = { sampling: sampling as SamplingValues };
+  if (resolvedAdapterPath !== undefined) request.adapterPath = resolvedAdapterPath;
   if (isSettingObject(templateArgs) && Object.keys(templateArgs).length > 0) {
     request.chatTemplateArgs = JSON.parse(JSON.stringify(templateArgs)) as SettingObject;
   }
-  // What a profile tells pi about the model (D-10) is read from the folded values and goes into `limits` only: no flag,
-  // no request field. The label says which profile supplied each value; a list is copied so the record shares nothing.
+  // What is told to pi about the model (D-10) is read from the folded values and goes into `limits` only: no flag,
+  // no request field. The label says which layer/profile supplied each value; a list is copied so the record shares nothing.
   const limits: LaunchLimits = {};
   const limitOf = (key: string) => {
     const row = ROWS_BY_PATH.get(`${LIMITS_PREFIX}${key}`);
@@ -1933,6 +2015,14 @@ export function buildLaunch(
   if (typeof contextWindow?.value === "number") limits.contextWindow = { value: contextWindow.value, label: contextWindow.label };
   const maxTokens = limitOf("maxTokens");
   if (typeof maxTokens?.value === "number") limits.maxTokens = { value: maxTokens.value, label: maxTokens.label };
+  if (limits.contextWindow !== undefined && limits.maxTokens !== undefined && limits.maxTokens.value >= limits.contextWindow.value) {
+    return {
+      ok: false,
+      errors: [
+        `model.limits.maxTokens (${limits.maxTokens.value}, ${limits.maxTokens.label}) must be less than model.limits.contextWindow (${limits.contextWindow.value}, ${limits.contextWindow.label})`,
+      ],
+    };
+  }
   const reasoning = limitOf("reasoning");
   if (typeof reasoning?.value === "boolean") limits.reasoning = { value: reasoning.value, label: reasoning.label };
   const input = limitOf("input");
@@ -1957,11 +2047,13 @@ export function buildLaunch(
  * mlx-lm cannot do (`skipped`, by flag name) are left out (D-19); host and port are never skipped.
  */
 export function toLaunchSpec(launch: ResolvedLaunch, skipped?: ReadonlySet<string>): LaunchSpec {
+  const adapterPath = launch.request.adapterPath;
   return {
     address: launch.address,
     baseUrl: launch.baseUrl,
     extraArgs: launch.flags.filter((flag) => !flag.core && !skipped?.has(flag.flag)).flatMap((flag) => flag.args),
-  };
+    ...(adapterPath !== undefined ? { warmupAdapters: adapterPath } : {}),
+  } as LaunchSpec;
 }
 
 /**
@@ -2051,7 +2143,7 @@ export function formatConfigErrors(errors: readonly string[]): string {
 
 /** A setting that needs the user's confirmation on every start because it runs code or opens the network (D-13). */
 export interface TrustRisk {
-  kind: "trustRemoteCode" | "host" | "baseUrl";
+  kind: "trustRemoteCode" | "host" | "baseUrl" | "allowedOrigins";
   /** The short phrase used in the refusal and cancel notices. */
   phrase: string;
   title: string;
@@ -2156,7 +2248,42 @@ export function trustRisks(prepared: Prepared): TrustRisk[] {
       message: `pi will send your conversation to ${shown} (from ${baseUrl.label}), which is not on this machine.`,
     });
   }
+
+  const origins = outsideProject("server.allowedOrigins");
+  if (origins !== undefined) {
+    const flag = prepared.flags.find((entry) => entry.path === "server.allowedOrigins");
+    if (flag !== undefined) {
+      const shown = showInDialog(flag.display);
+      risks.push({
+        kind: "allowedOrigins",
+        phrase: `allowing origins ${shown}`,
+        title: "Allow browser origins to call the local server?",
+        message: `The MLX server will allow CORS requests from ${shown} (from ${origins.label}), letting web pages call the local server.`,
+      });
+    }
+  }
   return risks;
+}
+
+/**
+ * Advisory warnings for valid but notable combinations in a resolved launch:
+ * 1. `sampling.seed` disables batching in `mlx_lm.server`.
+ * 2. `model.numDraftTokens` is set without `model.draftModel`.
+ * 3. `model.chatTemplate` and `model.useDefaultChatTemplate: true` are both set.
+ */
+export function launchWarnings(launch: ResolvedLaunch, skipped?: ReadonlySet<string>): string[] {
+  const warnings: string[] = [];
+  if (launch.request.sampling.seed !== undefined) {
+    warnings.push("sampling.seed is set; mlx_lm.server disables batching when a seed is provided.");
+  }
+  const hasFlag = (path: string) => launch.flags.some((flag) => flag.path === path && !skipped?.has(flag.flag));
+  if (hasFlag("model.numDraftTokens") && !hasFlag("model.draftModel")) {
+    warnings.push("model.numDraftTokens is set without model.draftModel and will have no effect.");
+  }
+  if (hasFlag("model.chatTemplate") && hasFlag("model.useDefaultChatTemplate")) {
+    warnings.push("both model.chatTemplate and model.useDefaultChatTemplate are set; verify which template you intend to use.");
+  }
+  return warnings;
 }
 
 /** The text that refuses a project file asking for a risky setting, without the "mlx-start failed: " prefix. */

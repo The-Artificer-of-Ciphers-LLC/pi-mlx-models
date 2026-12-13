@@ -2,7 +2,7 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer, type Socket } from "node:net";
-import { classifyHealth, createHealthProbe, formatStatus, type HealthProbe, type StatusView } from "./status.js";
+import { classifyHealth, createHealthProbe, formatStatus, probeHealthEndpoint, type HealthProbe, type StatusView } from "./status.js";
 import { freePort } from "./testkit.js";
 
 /**
@@ -56,7 +56,11 @@ const baseUrlOf = (port: number) => `http://127.0.0.1:${port}/v1`;
 test("createHealthProbe: a real listener that serves one model accepts and answers", { timeout: 20_000 }, async (t) => {
   const port = await listenHttp(t, ["m"]);
   const probe = await createHealthProbe()({ host: "127.0.0.1", port }, baseUrlOf(port));
-  assert.deepEqual(probe, { accepts: true, models: { answers: true, ids: ["m"] } });
+  assert.deepEqual(probe, {
+    accepts: true,
+    health: { answers: false, ok: false, status: 404 },
+    models: { answers: true, ids: ["m"] },
+  });
 });
 
 test("createHealthProbe: with nothing listening it does not accept and makes no models request", { timeout: 20_000 }, async () => {
@@ -76,7 +80,7 @@ test("createHealthProbe: a listener that accepts and never replies accepts but d
   const port = await listenSilent(t);
   const startedAt = Date.now();
   const probe = await createHealthProbe({ timeoutMs: 300 })({ host: "127.0.0.1", port }, baseUrlOf(port));
-  assert.deepEqual(probe, { accepts: true, models: { answers: false } });
+  assert.deepEqual(probe, { accepts: true, health: { answers: false, ok: false }, models: { answers: false } });
   assert.ok(Date.now() - startedAt < 3000, "the bound must apply to a server that never answers");
 });
 
@@ -88,6 +92,7 @@ test("createHealthProbe: the connect goes to the loopback for a wildcard host an
       connects.push([host, port]);
       return true;
     },
+    health: async () => ({ answers: true, ok: true, status: 200 }),
     models: async (options) => {
       asked.push(options);
       return { answers: true, ids: ["z"] };
@@ -96,7 +101,7 @@ test("createHealthProbe: the connect goes to the loopback for a wildcard host an
   })({ host: "0.0.0.0", port: 4321 }, "http://0.0.0.0:4321/v1");
   assert.deepEqual(connects, [["127.0.0.1", 4321]]);
   assert.deepEqual(asked, [{ baseUrl: "http://0.0.0.0:4321/v1", timeoutMs: 123 }]);
-  assert.deepEqual(probe, { accepts: true, models: { answers: true, ids: ["z"] } });
+  assert.deepEqual(probe, { accepts: true, health: { answers: true, ok: true, status: 200 }, models: { answers: true, ids: ["z"] } });
 });
 
 test("createHealthProbe: tracer - a real listener is ready and its status block names the address, the id and who started it", { timeout: 20_000 }, async (t) => {
@@ -284,4 +289,66 @@ test("formatStatus: a launch model id and preset key with escape sequences are c
   const text = formatStatus(view({ launch: { ...LAUNCH, modelId: "org/\u001b[2Jmodel", presetKey: "pre\u001bset" } }));
   assert.ok(!text.includes("\u001b"), JSON.stringify(text));
   assert.ok(text.includes("model") && text.includes("pre"), text);
+});
+
+test("createHealthProbe: a 503 from /health short-circuits models and classifies as down", async () => {
+  let modelsCalled = false;
+  const probe = await createHealthProbe({
+    connect: async () => true,
+    health: async () => ({ answers: true, ok: false, status: 503 }),
+    models: async () => {
+      modelsCalled = true;
+      return { answers: true, ids: ["m"] };
+    },
+  })({ host: "127.0.0.1", port: 8080 }, "http://127.0.0.1:8080/v1");
+  assert.equal(modelsCalled, false);
+  assert.deepEqual(probe, { accepts: true, health: { answers: true, ok: false, status: 503 }, models: { answers: false } });
+  assert.equal(classifyHealth("ready", probe), "down");
+  assert.equal(classifyHealth("none", probe), "down");
+  assert.equal(classifyHealth("starting", probe), "loading");
+});
+
+test("classifyHealth: ready session with ok /health and silent /v1/models stays ready", () => {
+  const probe: HealthProbe = { accepts: true, health: { answers: true, ok: true, status: 200 }, models: { answers: false } };
+  assert.equal(classifyHealth("ready", probe), "ready");
+});
+
+test("formatStatus: healthReason overrides the default down reason", () => {
+  const text = formatStatus(view({ health: "down", healthReason: "generation worker died (/health returned 503); run /mlx-restart" }));
+  assert.match(text, /generation worker died \(\/health returned 503\); run \/mlx-restart/);
+});
+
+test("probeHealthEndpoint: handles 200, 503, 404 and network errors against a real server", { timeout: 20_000 }, async (t) => {
+  let status = 200;
+  const server = createHttpServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: status === 200 ? "ok" : "error" }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+
+  assert.deepEqual(await probeHealthEndpoint({ baseUrl, timeoutMs: 1000 }), { answers: true, ok: true, status: 200 });
+  status = 503;
+  assert.deepEqual(await probeHealthEndpoint({ baseUrl, timeoutMs: 1000 }), { answers: true, ok: false, status: 503 });
+  status = 404;
+  assert.deepEqual(await probeHealthEndpoint({ baseUrl, timeoutMs: 1000 }), { answers: false, ok: false, status: 404 });
+
+  const closedPort = await freePort();
+  assert.deepEqual(await probeHealthEndpoint({ baseUrl: `http://127.0.0.1:${closedPort}/v1`, timeoutMs: 500 }), {
+    answers: false,
+    ok: false,
+  });
 });

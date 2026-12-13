@@ -3,6 +3,7 @@
  * came from (MOD-01). The context window is read from the model's own `config.json`.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { HF_HOME } from "./config.js";
 import { cleanLabel, clipDiagnostic, redactCredentials } from "./diagnostic.js";
@@ -46,6 +47,8 @@ export type ModelConfigRead = { ok: true; config: unknown; source: "cache" | "hu
 export interface ReadModelConfigOptions {
   /** Whether the Hugging Face Hub may be asked when the cache has no copy. */
   hub: boolean;
+  /** What a `./` or `../` model path is resolved against for this call; overrides the reader's `cwd`. */
+  cwd?: string;
 }
 
 /** Looks up a model's `config.json`. Never throws and never rejects. */
@@ -60,6 +63,8 @@ export interface ModelConfigReaderOptions {
   hubBaseUrl?: string;
   /** What a `./` or `../` model path is resolved against; default is the process's working directory. */
   cwd?: string;
+  /** Home directory used to resolve `~/` paths and the standard Hugging Face cache; default is `homedir()`. */
+  home?: string;
 }
 
 export interface ModelInfo {
@@ -92,23 +97,36 @@ export interface LaunchLimits {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** `holder.max_position_embeddings` when it is an own property holding a positive safe integer. */
-const windowOf = (holder: unknown): number | undefined => {
-  if (!isRecord(holder) || !Object.hasOwn(holder, "max_position_embeddings")) return undefined;
-  const value = holder.max_position_embeddings;
+/** `holder[key]` when it is an own property holding a positive safe integer. */
+const posInt = (holder: Record<string, unknown>, key: string): number | undefined => {
+  if (!Object.hasOwn(holder, key)) return undefined;
+  const value = holder[key];
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 };
 
+/** `config[key].max_position_embeddings` when `key` is an own object holding a positive safe integer. */
+const nestedWindowOf = (config: Record<string, unknown>, key: string): number | undefined => {
+  if (!Object.hasOwn(config, key)) return undefined;
+  const child = config[key];
+  return isRecord(child) ? posInt(child, "max_position_embeddings") : undefined;
+};
+
 /**
- * The context window a `config.json` declares (D-01): `text_config.max_position_embeddings` when that is a positive safe
- * integer (multimodal models such as gemma-4 and KAT-Coder keep it there and have no top-level value), else the top-level
- * `max_position_embeddings`, else nothing. Only two named own properties are read, so a `__proto__` key or an inherited
- * value changes nothing (T-05-06).
+ * The context window a `config.json` declares (D-01): `text_config.max_position_embeddings`,
+ * `llm_config.max_position_embeddings`, or `language_config.max_position_embeddings` when that is a positive safe integer,
+ * else top-level `max_position_embeddings`, `n_positions`, or `max_seq_len`, else nothing. Only named own properties are
+ * read, so a `__proto__` key or an inherited value changes nothing (T-05-06).
  */
 export function contextWindowOf(config: unknown): number | undefined {
   if (!isRecord(config)) return undefined;
-  const nested = Object.hasOwn(config, "text_config") ? windowOf(config.text_config) : undefined;
-  return nested ?? windowOf(config);
+  return (
+    nestedWindowOf(config, "text_config") ??
+    nestedWindowOf(config, "llm_config") ??
+    nestedWindowOf(config, "language_config") ??
+    posInt(config, "max_position_embeddings") ??
+    posInt(config, "n_positions") ??
+    posInt(config, "max_seq_len")
+  );
 }
 
 /**
@@ -232,8 +250,9 @@ function readFromCache(cacheRoot: string, modelId: string): ModelConfigRead {
   return toRead(readConfigFile(join(entry, "snapshots", newest, "config.json")), "cache", NOT_IN_CACHE);
 }
 
-/** An id that is an absolute path, or starts with `./` or `../`, names a local model directory. */
-const isLocalPath = (id: string): boolean => isAbsolute(id) || id.startsWith("./") || id.startsWith("../");
+/** An id that is an absolute path, starts with `./`, `../`, or `~/`, or is `~`, names a local model directory. */
+const isLocalPath = (id: string): boolean =>
+  isAbsolute(id) || id.startsWith("./") || id.startsWith("../") || id === "~" || id.startsWith("~/");
 
 /** Every Hub failure is this prefix and a constant phrase, so a reason never holds a token, a URL or a thrown message. */
 const HUB_MISS_PREFIX = "not in the local cache; ";
@@ -343,16 +362,30 @@ async function readFromHub(request: HubRequest): Promise<ModelConfigRead> {
  */
 export function createModelConfigReader(options: ModelConfigReaderOptions = {}): ReadModelConfig {
   const env = options.env ?? process.env;
+  const home = options.home ?? homedir();
   const cacheRoot = options.cacheRoot ?? resolveCacheRoot(env);
   return async (modelId, readOptions) => {
     try {
       if (isLocalPath(modelId)) {
-        const directory = resolve(options.cwd ?? process.cwd(), modelId);
+        const directory =
+          modelId === "~"
+            ? home
+            : modelId.startsWith("~/")
+              ? resolve(home, modelId.slice(2))
+              : resolve(readOptions.cwd ?? options.cwd ?? process.cwd(), modelId);
         return toRead(readConfigFile(join(directory, "config.json")), "path", NO_CONFIG_IN_DIRECTORY);
       }
       if (!isHfRepoId(modelId)) return { ok: false, reason: NOT_AN_ID };
       const cached = readFromCache(cacheRoot, modelId);
-      if (cached.ok || cached.reason !== NOT_IN_CACHE || !readOptions.hub) return cached;
+      if (cached.ok || cached.reason !== NOT_IN_CACHE) return cached;
+      if (options.cacheRoot === undefined && !env.HF_HUB_CACHE?.trim()) {
+        const standardCache = join(env.HF_HOME?.trim() || join(home, ".cache", "huggingface"), "hub");
+        if (standardCache !== cacheRoot) {
+          const fallbackCached = readFromCache(standardCache, modelId);
+          if (fallbackCached.ok || fallbackCached.reason !== NOT_IN_CACHE) return fallbackCached;
+        }
+      }
+      if (!readOptions.hub) return cached;
       if (OFFLINE_VALUES.has((env.HF_HUB_OFFLINE ?? "").trim().toLowerCase())) {
         return hubMiss("the Hugging Face Hub was not asked because HF_HUB_OFFLINE is set");
       }
@@ -371,7 +404,15 @@ export function createModelConfigReader(options: ModelConfigReaderOptions = {}):
 }
 
 /** The whole name tokens that mark a model as a reasoning model (D-04). `kat-coder` is deliberately not one. */
-export const REASONING_NAME_TOKENS: readonly string[] = ["r1", "qwq", "thinking", "reasoning", "reasoner", "magistral"];
+export const REASONING_NAME_TOKENS: readonly string[] = [
+  "r1",
+  "qwq",
+  "thinking",
+  "reasoning",
+  "reasoner",
+  "magistral",
+  "deepseekr1",
+];
 
 /**
  * Whether the last segment of `id` (after the final `/` or `\`), lower-cased and split on every run of characters that is
@@ -407,10 +448,15 @@ export function deriveModelInfo(input: { id: string; config?: ModelConfigRead; l
   // mention thinking for a model that does not think (Qwen3 Instruct 2507), so as a hint it could never change a correct
   // outcome (D-04).
   const reasoning: boolean = limits?.reasoning?.value ?? (preset ? preset.reasoning : isReasoningModelId(input.id));
+  const rawMaxTokens = limits?.maxTokens?.value ?? defaultMaxTokens(contextWindow, reasoning);
+  const maxTokens =
+    limits?.maxTokens?.value !== undefined && contextWindow > 1 && limits.maxTokens.value >= contextWindow
+      ? Math.min(limits.maxTokens.value, Math.max(1, contextWindow - 1))
+      : rawMaxTokens;
   const info: ModelInfo = {
     contextWindow,
     contextSource: limits?.contextWindow?.label ?? (declared === undefined ? "fallback" : "config.json"),
-    maxTokens: limits?.maxTokens?.value ?? defaultMaxTokens(contextWindow, reasoning),
+    maxTokens,
     maxTokensSource: limits?.maxTokens?.label ?? "default",
     reasoning,
     reasoningSource: limits?.reasoning?.label ?? (preset ? "preset" : reasoning ? "model name" : "default"),
@@ -479,5 +525,26 @@ export function outputLimitNotice(requested: number, info: ModelInfo): string | 
   return (
     `sampling.maxTokens ${requested} is above the output limit pi is told about, ${info.maxTokens} (${shownSource(info.maxTokensSource)}); ` +
     `pi sizes its context for ${info.maxTokens}. Set limits.maxTokens in the profile to match.`
+  );
+}
+
+/**
+ * Advisory warning when a model's derived context window is large (>= 65536) without an explicit context or memory
+ * limit configured, so users on unified memory know how to bound memory growth in long sessions.
+ */
+export function highContextNotice(info: ModelInfo, hasMemoryLimit: boolean): string | undefined {
+  if (
+    hasMemoryLimit ||
+    info.contextWindow < 65536 ||
+    info.contextSource === "fallback" ||
+    info.contextSource.startsWith("profile") ||
+    info.contextSource.startsWith("global") ||
+    info.contextSource.startsWith("project")
+  ) {
+    return undefined;
+  }
+  return (
+    `context window is ${info.contextWindow} (${shownSource(info.contextSource)}) with no memory limit; ` +
+    `for long sessions on unified memory, consider setting limits.contextWindow or server.promptCacheBytes / server.kvBits`
   );
 }

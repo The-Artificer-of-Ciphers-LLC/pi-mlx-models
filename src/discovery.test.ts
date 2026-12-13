@@ -199,3 +199,46 @@ test("probeModels: discoverModelIds still returns an empty list where the probe 
   assert.deepEqual(await probeModels({ baseUrl }), { answers: false });
   assert.deepEqual(await discoverModelIds({ baseUrl }), []);
 });
+
+test("probeModels: deduplicates ids, cancels non-200 bodies, and rejects bodies over 2 MiB", async () => {
+  const dedup = await probeModels({
+    baseUrl: "http://example.invalid/v1",
+    fetch: async () => new Response(JSON.stringify({ data: [{ id: "a" }, { id: "b" }, { id: "a" }] }), { status: 200 }),
+  });
+  assert.deepEqual(dedup, { answers: true, ids: ["a", "b"] });
+
+  let cancelled = false;
+  const non200 = await probeModels({
+    baseUrl: "http://example.invalid/v1",
+    fetch: async () =>
+      new Response(
+        new ReadableStream({
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 503 },
+      ),
+  });
+  assert.deepEqual(non200, { answers: false });
+  assert.equal(cancelled, true);
+
+  let bigCancelled = false;
+  const big = await probeModels({
+    baseUrl: "http://example.invalid/v1",
+    fetch: async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.enqueue(new Uint8Array(1024 * 1024));
+          },
+          cancel() {
+            bigCancelled = true;
+          },
+        }),
+        { status: 200 },
+      ),
+  });
+  assert.deepEqual(big, { answers: false });
+  assert.equal(bigCancelled, true);
+});

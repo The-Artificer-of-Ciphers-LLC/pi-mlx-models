@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PROVIDER_ID, VENV_PYTHON } from "./config.js";
@@ -2115,7 +2115,9 @@ test("an install that lists every flag adds no warning and passes everything", a
 
   await startMlx(h, "qwen3_4b");
 
-  assert.deepEqual(warningTexts(h.notes), []);
+  assert.deepEqual(warningTexts(h.notes), [
+    "model.numDraftTokens is set without model.draftModel and will have no effect.",
+  ]);
   assert.deepEqual(h.server.launches[0]?.extraArgs, [
     "--allowed-origins=http://a.test",
     "--log-level=DEBUG",
@@ -2213,6 +2215,7 @@ test("mlx-lm 0.24.0 skips all five sampling flags with one warning, the request-
 
   assert.deepEqual(warningTexts(h.notes), [
     "Skipped --temp, --top-p, --top-k, --min-p, --max-tokens: not supported by mlx-lm 0.24.0 (run /mlx-init to upgrade)",
+    "sampling.seed is set; mlx_lm.server disables batching when a seed is provided.",
   ]);
   assert.equal(h.server.startCalls.length, 1);
   assert.deepEqual(h.server.launches[0]?.extraArgs, []);
@@ -2229,7 +2232,9 @@ test("mlx-lm 0.28.1 passes all five sampling flags in schema order with no warni
 
   await startMlx(h, "qwen3_4b");
 
-  assert.deepEqual(warningTexts(h.notes), []);
+  assert.deepEqual(warningTexts(h.notes), [
+    "sampling.seed is set; mlx_lm.server disables batching when a seed is provided.",
+  ]);
   assert.deepEqual(h.server.launches[0]?.extraArgs, ["--temp=0.2", "--top-p=0.9", "--top-k=40", "--min-p=0.05", "--max-tokens=2048"]);
 });
 
@@ -2428,6 +2433,7 @@ async function setupRealInstall(
   return { hostCalls, server, settings, ...fakePi, ...fakeCtx };
 }
 
+const pipVersionStep = [VENV_PYTHON, "-m", "pip", "--version"];
 const pipStep = (spec: string) => [VENV_PYTHON, "-m", "pip", "install", "--upgrade", spec, PIP_INDEX_ARG];
 
 test("an exact pin in the global file reaches pip as the single spec mlx-lm==X through mlx-init", async () => {
@@ -2435,7 +2441,7 @@ test("an exact pin in the global file reaches pip as the single spec mlx-lm==X t
 
   await h.commands.get("mlx-init")!("", h.ctx);
 
-  assert.deepEqual(h.hostCalls.filter((call) => call.includes("pip")), [pipStep("pip"), pipStep("mlx-lm==0.31.1")]);
+  assert.deepEqual(h.hostCalls.filter((call) => call.includes("pip")), [pipVersionStep, pipStep("pip"), pipStep("mlx-lm==0.31.1")]);
   assert.ok(h.notes.some((n) => n.type === "info" && n.message === "MLX runtime installed."));
   assert.deepEqual(errors(h.notes), []);
 });
@@ -2445,7 +2451,7 @@ test("with no mlxLm key mlx-init floats: the mlx-lm step keeps the floor spec", 
 
   await h.commands.get("mlx-init")!("", h.ctx);
 
-  assert.deepEqual(h.hostCalls.filter((call) => call.includes("pip")), [pipStep("pip"), pipStep("mlx-lm>=0.24.0")]);
+  assert.deepEqual(h.hostCalls.filter((call) => call.includes("pip")), [pipVersionStep, pipStep("pip"), pipStep("mlx-lm>=0.24.0")]);
 });
 
 test("the word latest floats exactly like no setting", async () => {
@@ -2453,7 +2459,7 @@ test("the word latest floats exactly like no setting", async () => {
 
   await h.commands.get("mlx-init")!("", h.ctx);
 
-  assert.deepEqual(h.hostCalls.filter((call) => call.includes("pip")), [pipStep("pip"), pipStep("mlx-lm>=0.24.0")]);
+  assert.deepEqual(h.hostCalls.filter((call) => call.includes("pip")), [pipVersionStep, pipStep("pip"), pipStep("mlx-lm>=0.24.0")]);
 });
 
 test("a bad mlxLm.version refuses mlx-init before any side effect", async () => {
@@ -2613,6 +2619,7 @@ test("a mirror in the global file is the only index in both pip steps, as one el
   assert.deepEqual(
     h.hostCalls.filter((call) => call.includes("pip")),
     [
+      pipVersionStep,
       [VENV_PYTHON, "-m", "pip", "install", "--upgrade", "pip", mirrorArg],
       [VENV_PYTHON, "-m", "pip", "install", "--upgrade", "mlx-lm>=0.24.0", mirrorArg],
     ],
@@ -3990,13 +3997,12 @@ test("a server that exits while the other listed models are being read ends the 
   for (let i = 0; i < 50 && held === 0; i += 1) await flush();
   assert.equal(held, 1, "the post-ready registration is waiting on a read");
   emit?.({ type: "exited" });
-  const registrations = h.providerCalls.length;
 
   gate.resolve({ ok: true, config: { max_position_embeddings: 65536 }, source: "cache" });
   await started;
   await flush();
 
-  assert.equal(h.providerCalls.length, registrations, "nothing is registered after the server exited");
+  assert.deepEqual(modelIdsOf(h.providerCalls.at(-1)), [QWEN_ID, "org/cached"], "crash handler clears loaded model so only discovered (if any) remain; no post-ready model line or ready message");
   assert.equal(modelNotes(h.notes).length, 0, "no model line");
   assert.equal(h.notes.some((n) => n.message === READY_NOTE), false, "no ready message");
   assert.equal(lastStatus(h.statuses), "mlx: stopped");
@@ -4006,15 +4012,21 @@ test("a server that exits while the other listed models are being read ends the 
 // Reasoning models: the flag, the compat object and the id rule through the registration (MOD-02, D-04, D-06)
 // ---------------------------------------------------------------------------------------------------------------------
 
-const REASONING_COMPAT = { supportsDeveloperRole: false, supportsReasoningEffort: false };
+const MLX_LM_COMPAT = {
+  supportsDeveloperRole: false,
+  supportsReasoningEffort: false,
+  supportsStore: false,
+  supportsLongCacheRetention: false,
+  maxTokensField: "max_tokens",
+};
 
-test("a raw-id launch registers reasoning with the compat object when the id is on the list, and neither when it is not", async () => {
+test("a raw-id launch registers reasoning from the id rule and unconditional mlx-lm compat on every model", async () => {
   const thinking = await setup();
   await thinking.commands.get("mlx-start")!("org/Foo-Thinking-2507", thinking.ctx);
   const flagged = thinking.providerCalls.at(-1)?.config.models[0];
   assert.equal(flagged.id, "org/Foo-Thinking-2507");
   assert.equal(flagged.reasoning, true);
-  assert.deepEqual(flagged.compat, REASONING_COMPAT);
+  assert.deepEqual(flagged.compat, MLX_LM_COMPAT);
   assert.ok(modelNotes(thinking.notes)[0].message.includes("reasoning yes (model name)"));
 
   const instruct = await setup();
@@ -4022,7 +4034,7 @@ test("a raw-id launch registers reasoning with the compat object when the id is 
   const plain = instruct.providerCalls.at(-1)?.config.models[0];
   assert.equal(plain.id, "org/Foo-Instruct");
   assert.equal(plain.reasoning, false);
-  assert.equal("compat" in plain, false);
+  assert.deepEqual(plain.compat, MLX_LM_COMPAT);
   assert.ok(modelNotes(instruct.notes)[0].message.includes("reasoning no (default)"));
 });
 
@@ -4035,7 +4047,7 @@ test("launching the R1 distill by its full model id registers reasoning, the com
   assert.equal(model.id, MODEL_PRESETS[0].modelId);
   assert.equal(model.reasoning, true);
   assert.equal(model.maxTokens, 32768);
-  assert.deepEqual(model.compat, REASONING_COMPAT);
+  assert.deepEqual(model.compat, MLX_LM_COMPAT);
   assert.deepEqual(model.input, ["text"]);
 });
 
@@ -4049,12 +4061,12 @@ test("with provider.listAllModels true an other listed model gets the flag and t
   const models = h.providerCalls.at(-1)?.config.models as Array<Record<string, unknown> & { id: string }>;
   const byId = Object.fromEntries(models.map((m) => [m.id, m]));
   assert.equal(byId["org/Some-QwQ-32B"].reasoning, true);
-  assert.deepEqual(byId["org/Some-QwQ-32B"].compat, REASONING_COMPAT);
+  assert.deepEqual(byId["org/Some-QwQ-32B"].compat, MLX_LM_COMPAT);
   assert.equal(byId["org/Some-QwQ-32B"].maxTokens, 32768);
   assert.equal(byId["org/Plain-Instruct"].reasoning, false);
-  assert.equal("compat" in byId["org/Plain-Instruct"], false);
+  assert.deepEqual(byId["org/Plain-Instruct"].compat, MLX_LM_COMPAT);
   assert.equal(byId[QWEN_ID].reasoning, false);
-  assert.equal("compat" in byId[QWEN_ID], false);
+  assert.deepEqual(byId[QWEN_ID].compat, MLX_LM_COMPAT);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -4099,7 +4111,7 @@ test("limits.input registers the image entry too; a launch without it registers 
   assert.deepEqual(gemma.providerCalls.at(-1)?.config.models[0].input, ["text"]);
 });
 
-test("limits.reasoning false on the R1 distill registers a plain model: no compat property and an output limit of 8192", async () => {
+test("limits.reasoning false on the R1 distill registers a plain model with mlx-lm compat and an output limit of 8192", async () => {
   const settings = freshSettings({});
   writeGlobal(settings, { models: { deepseek_r1_1_5b: { profiles: { plain: { limits: { reasoning: false } } } } } });
   const h = await setup({ settings });
@@ -4110,7 +4122,7 @@ test("limits.reasoning false on the R1 distill registers a plain model: no compa
   const model = h.providerCalls.at(-1)?.config.models[0];
   assert.equal(model.id, MODEL_PRESETS[0].modelId);
   assert.equal(model.reasoning, false);
-  assert.equal("compat" in model, false);
+  assert.deepEqual(model.compat, MLX_LM_COMPAT);
   assert.equal(model.maxTokens, 8192);
   assert.ok(modelNotes(h.notes)[0].message.includes("reasoning no (profile plain)"));
 });
@@ -6235,4 +6247,136 @@ test("auto-start ignores the project settings file while /mlx-last still honors 
   assert.deepEqual(errors(last.notes), []);
   assert.equal(last.server.launches[0]?.address.port, 9301, "an interactive /mlx-last reads the project file");
   assert.deepEqual(last.server.launches[0]?.extraArgs, ["--log-level=DEBUG"]);
+});
+
+// ---- Integration fixes: shutdown, defaultModel, local paths, listAllModels, status 503, highContextNotice ----
+
+test("session_shutdown clears provider models directly without calling discoverModelIds and aborts in-flight install", async () => {
+  const gate = deferred();
+  let aborted = false;
+  const settings = freshSettings({});
+  writeGlobal(settings, { provider: { listAllModels: true } });
+  const h = await setup({
+    settings,
+    discovered: [QWEN_ID],
+    ensureInstalled: async (opts) => {
+      opts?.signal?.addEventListener?.("abort", () => {
+        aborted = true;
+      });
+      await gate.promise;
+    },
+    sleep: never,
+  });
+  const starting = h.commands.get("mlx-start")!("qwen3_4b", h.ctx);
+  await flush();
+  const discoveryBeforeShutdown = h.discoveryCalls;
+  await h.handlers.get("session_shutdown")!();
+  gate.resolve();
+  await starting;
+
+  assert.equal(aborted, true, "session_shutdown aborted the in-flight install signal");
+  assert.equal(h.discoveryCalls, discoveryBeforeShutdown, "session_shutdown must not call discoverModelIds");
+  assert.deepEqual(modelIdsOf(h.providerCalls.at(-1)), []);
+});
+
+test("non-interactive /mlx-start with no model uses prepared.defaultModel without opening the picker", async () => {
+  const settings = freshSettings({});
+  writeGlobal(settings, { defaultModel: OTHER_PRESET.key });
+  let selectCalled = false;
+  const h = await setup({
+    settings,
+    ctx: { hasUI: false },
+  });
+  h.ctx.ui.select = async () => {
+    selectCalled = true;
+    return undefined;
+  };
+
+  await h.commands.get("mlx-start")!("", h.ctx);
+
+  assert.equal(selectCalled, false);
+  assert.deepEqual(h.server.startCalls, [OTHER_PRESET.modelId]);
+});
+
+test("local model paths (~, ./, ../, symlinks) resolve against home and cwd before server.start and readModelConfig", async () => {
+  const cwd = newCwd();
+  const realDir = join(cwd, "real-model");
+  const linkDir = join(cwd, "link-model");
+  mkdirSync(realDir, { recursive: true });
+  writeFileSync(join(realDir, "config.json"), '{"max_position_embeddings":65536}');
+  symlinkSync(realDir, linkDir);
+
+  let seenCwd: string | undefined;
+  const settings = freshSettings({});
+  const h = await setup({
+    settings,
+    ctx: { cwd },
+    readModelConfig: async (modelId, options) => {
+      seenCwd = options.cwd;
+      return { ok: true, config: { max_position_embeddings: 65536 }, source: "path" };
+    },
+  });
+
+  await h.commands.get("mlx-start")!("./link-model", h.ctx);
+  assert.equal(seenCwd, cwd);
+  assert.equal(h.server.startCalls[0], realpathSync(realDir));
+  assert.equal(h.providerCalls.at(-1)?.config.models[0].id, realpathSync(realDir));
+});
+
+test("listAllModels: true always includes loaded.id deduplicated", async () => {
+  const h = await setupListAll(["org/other-model"], {
+    ids: { "org/other-model": { max_position_embeddings: 32768 } },
+  });
+
+  await h.commands.get("mlx-start")!("qwen3_4b", h.ctx);
+  const ids = modelIdsOf(h.providerCalls.at(-1));
+  assert.deepEqual(ids, ["org/other-model", QWEN_ID]);
+
+  const hDup = await setupListAll([QWEN_ID, "org/other-model"], {
+    ids: { "org/other-model": { max_position_embeddings: 32768 } },
+  });
+  await hDup.commands.get("mlx-start")!("qwen3_4b", hDup.ctx);
+  assert.deepEqual(modelIdsOf(hDup.providerCalls.at(-1)), [QWEN_ID, "org/other-model"]);
+});
+
+test("/mlx-status re-probes when a launch starts during initial probe and reports 503 healthReason", async () => {
+  const probeGate = deferred<HealthProbe>();
+  let probeCalls = 0;
+  const h = await setup({
+    probeHealth: async () => {
+      probeCalls += 1;
+      if (probeCalls === 1) return probeGate.promise;
+      return { accepts: true, health: { answers: true, ok: false, status: 503 }, models: { answers: false } };
+    },
+  });
+
+  const statusCall = h.commands.get("mlx-status")!("", h.ctx);
+  await flush();
+  await h.commands.get("mlx-start")!("qwen3_4b", h.ctx);
+  probeGate.resolve({ accepts: false, models: { answers: false } });
+  await statusCall;
+
+  assert.equal(probeCalls, 2, "re-probed after launchRecord appeared during initial probe");
+  const statusNote = h.notes.at(-1)?.message ?? "";
+  assert.match(statusNote, /status: down \(generation worker died \(\/health returned 503\); run \/mlx-restart\)/);
+});
+
+test("highContextNotice is surfaced for >= 65536 without memory limit and suppressed when promptCacheBytes is set", async () => {
+  const h = await setup({
+    readModelConfig: makeFakeModelConfig({ [QWEN_ID]: { max_position_embeddings: 131072 } }).read,
+  });
+  await h.commands.get("mlx-start")!("qwen3_4b", h.ctx);
+  assert.ok(h.notes.some((n) => n.type === "info" && n.message.includes("context window is 131072")));
+
+  const settings = freshSettings({});
+  writeGlobal(settings, { server: { promptCacheBytes: 1024 * 1024 * 1024 } });
+  const hBounded = await setup({
+    settings,
+    readModelConfig: makeFakeModelConfig({ [QWEN_ID]: { max_position_embeddings: 131072 } }).read,
+  });
+  await hBounded.commands.get("mlx-start")!("qwen3_4b", hBounded.ctx);
+  assert.equal(
+    hBounded.notes.some((n) => n.message.includes("with no memory limit")),
+    false,
+  );
 });

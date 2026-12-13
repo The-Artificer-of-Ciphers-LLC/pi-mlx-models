@@ -180,21 +180,17 @@ test("editableKeys global: exactly the rows that are not per-model, taken from t
   assert.equal(pathsOf("global").some((path) => path.startsWith("model.")), false);
 });
 
-test("editableKeys model scopes: the per-model rows except the limits rows; a profile adds the limits rows", () => {
+test("editableKeys model scopes: modelBlock, modelEntry, and profile all include every per-model row including limits", () => {
   const perModel = SETTINGS.filter((row) => row.perModel === true);
-  const withoutLimits = perModel.filter((row) => !row.path.startsWith(LIMITS)).map((row) => row.path);
-  assert.deepEqual(pathsOf("modelBlock"), withoutLimits);
-  assert.deepEqual(pathsOf("modelEntry"), withoutLimits);
-  assert.deepEqual(
-    pathsOf("profile"),
-    perModel.map((row) => row.path),
-  );
+  assert.deepEqual(pathsOf("modelBlock"), perModel.map((row) => row.path));
+  assert.deepEqual(pathsOf("modelEntry"), perModel.map((row) => row.path));
+  assert.deepEqual(pathsOf("profile"), perModel.map((row) => row.path));
   assert.deepEqual(
     pathsOf("profile").filter((path) => path.startsWith(LIMITS)),
     ["model.limits.contextWindow", "model.limits.maxTokens", "model.limits.reasoning", "model.limits.input"],
   );
-  assert.equal(pathsOf("modelBlock").includes("model.limits.contextWindow"), false);
-  assert.equal(pathsOf("modelEntry").includes("model.limits.contextWindow"), false);
+  assert.equal(pathsOf("modelBlock").includes("model.limits.contextWindow"), true);
+  assert.equal(pathsOf("modelEntry").includes("model.limits.contextWindow"), true);
   assert.equal(pathsOf("profile").includes("model.limits.contextWindow"), true);
   assert.equal(pathsOf("profile").includes("server.port"), false);
 });
@@ -217,7 +213,7 @@ test("editableKeys labels: the row path where the file has it, the name inside t
 });
 
 /** A text each kind of row accepts somewhere in the table; the first one a row takes is its sample. */
-const SAMPLES = ["5", "0.5", "true", "INFO", "latest", "localhost", "http://localhost:8080/v1", "https://pypi.org/simple", '{"a":1}', "text,image", "a,b", "###", "/tmp/example.json", "org/model"];
+const SAMPLES = ["5", "64", "0.5", "true", "INFO", "latest", "localhost", "http://localhost:8080/v1", "https://pypi.org/simple", '{"a":1}', "text,image", "a,b", "###", "/tmp/example.json", "org/model"];
 
 test("editableKeys offers only keys the file reader accepts: a sample value for every key of every scope passes the whole-file validation", (t) => {
   const dir = tempDir(t);
@@ -750,4 +746,44 @@ test("unsetAt keeps an emptied container: removing the last key of a profile lea
   const tree: ConfigTree = { models: { m: { profiles: { p: {} } } } };
   assert.deepEqual(plain(unsetAt(tree, ["models", "m", "profiles", "p"])), { models: { m: { profiles: {} } } });
   assert.deepEqual(tree, { models: { m: { profiles: { p: {} } } } });
+});
+
+test("createProfile preserves an existing profile object without wiping it", () => {
+  const tree = entryTree();
+  const same = createProfile(tree, "org/a", "fast");
+  assert.deepEqual(plain(getAt(same, ["models", "org/a", "profiles", "fast"])), { sampling: { temperature: 0.2 } });
+});
+
+test("convertInput preserves whitespace and bracketed non-JSON stop strings, and normalizes baseUrl and limits.input", () => {
+  assert.equal(converted("model.sampling.stop", "\n"), "\n");
+  assert.equal(converted("model.sampling.stop", "User: "), "User: ");
+  assert.equal(converted("model.sampling.stop", "[/INST]"), "[/INST]");
+  assert.equal(converted("model.sampling.stop", "[DONE]"), "[DONE]");
+  assert.equal(converted("model.sampling.stop", "[1, 2]"), "[1, 2]");
+  assert.equal(converted("baseUrl", "http://localhost:8080/v1/"), "http://localhost:8080/v1");
+  assert.deepEqual(converted("model.limits.input", "text, image, text"), ["text", "image"]);
+  assert.deepEqual(converted("server.allowedOrigins", "https://a.test, https://b.test"), ["https://a.test", "https://b.test"]);
+});
+
+test("editConfig allows fixing one problem in an already-invalid file when errors strictly decrease without new errors", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-mlx-edit-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify({ server: { kvBits: 7, kvGroupSize: 16 } }));
+
+  const fixedOne = editConfig(path, (draft) => setAt(draft, ["server", "kvBits"], 4));
+  assert.deepEqual(fixedOne, { ok: true, created: false, changed: true });
+
+  const introducedNew = editConfig(path, (draft) => setAt(draft, ["server", "port"], 99999));
+  assert.equal(introducedNew.ok, false);
+});
+
+test("renderConfig reports dangling models[id].defaultProfile references", () => {
+  const text = renderConfig(
+    { state: "ok", data: { models: { qwen3_4b: { defaultProfile: "missing", profiles: { fast: {} } } } } },
+    "/tmp/config.json",
+  );
+  assert.ok(text.includes("Problems"), text);
+  assert.ok(text.includes('models["qwen3_4b"].defaultProfile'), text);
+  assert.ok(text.includes("missing"), text);
 });

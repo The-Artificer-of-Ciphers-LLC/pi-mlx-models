@@ -14,9 +14,16 @@ import type { ServerAddress } from "./server.js";
  */
 export const STATUS_PROBE_TIMEOUT_MS = 1500;
 
-/** What one probe of a host and port found: whether a connect is accepted and, only then, whether /v1/models answers. */
+/** What one probe of a host and port found: whether a connect is accepted and, only then, whether /health and /v1/models answer. */
+export interface HealthEndpointProbe {
+  answers: boolean;
+  ok: boolean;
+  status?: number;
+}
+
 export interface HealthProbe {
   accepts: boolean;
+  health?: HealthEndpointProbe;
   models: ModelsProbe;
 }
 
@@ -24,20 +31,40 @@ export type ProbeHealth = (address: ServerAddress, baseUrl: string) => Promise<H
 
 export interface HealthProbeDeps {
   connect?: (host: string, port: number) => Promise<boolean>;
+  health?: (options: { baseUrl: string; timeoutMs: number }) => Promise<HealthEndpointProbe>;
   models?: (options: { baseUrl: string; timeoutMs: number }) => Promise<ModelsProbe>;
-  /** Bound of the models request; defaults to STATUS_PROBE_TIMEOUT_MS. */
+  /** Bound of the models/health request; defaults to STATUS_PROBE_TIMEOUT_MS. */
   timeoutMs?: number;
 }
 
-/** Connect first; ask /v1/models only when the connect is accepted, so nothing listening costs no HTTP request. */
+export async function probeHealthEndpoint(options: { baseUrl: string; timeoutMs: number }): Promise<HealthEndpointProbe> {
+  const healthUrl = `${options.baseUrl.replace(/\/v1\/?$/, "")}/health`;
+  try {
+    const res = await fetch(healthUrl, { signal: AbortSignal.timeout(options.timeoutMs) });
+    await res.body?.cancel().catch(() => {});
+    if (res.status === 200) return { answers: true, ok: true, status: 200 };
+    if (res.status === 503) return { answers: true, ok: false, status: 503 };
+    if (res.status === 404) return { answers: false, ok: false, status: 404 };
+    return { answers: res.status >= 500, ok: res.ok, status: res.status };
+  } catch {
+    return { answers: false, ok: false };
+  }
+}
+
+/** Connect first; ask /health and /v1/models only when the connect is accepted, so nothing listening costs no HTTP request. */
 export function createHealthProbe(deps: HealthProbeDeps = {}): ProbeHealth {
   const connect = deps.connect ?? ((host: string, port: number) => connectProbe(host, port));
+  const healthProbe = deps.health ?? probeHealthEndpoint;
   const models = deps.models ?? probeModels;
   const timeoutMs = deps.timeoutMs ?? STATUS_PROBE_TIMEOUT_MS;
   return async (address, baseUrl) => {
     const accepts = await connect(probeAddress(address.host), address.port);
     if (!accepts) return { accepts: false, models: { answers: false } };
-    return { accepts: true, models: await models({ baseUrl, timeoutMs }) };
+    const health = await healthProbe({ baseUrl, timeoutMs });
+    if (health.status === 503) {
+      return { accepts: true, health: { answers: true, ok: false, status: 503 }, models: { answers: false } };
+    }
+    return { accepts: true, health, models: await models({ baseUrl, timeoutMs }) };
   };
 }
 
@@ -46,6 +73,7 @@ export type Health = "ready" | "loading" | "down" | "not answering";
 
 export interface StatusView {
   health: Health;
+  healthReason?: string;
   address: ServerAddress;
   session: SessionState;
   launch?: {
@@ -69,7 +97,9 @@ export interface StatusView {
 export function classifyHealth(session: SessionState, probe: HealthProbe): Health {
   if (session === "starting") return "loading";
   if (!probe.accepts) return "down";
+  if (probe.health?.answers && !probe.health.ok) return "down";
   if (probe.models.answers) return "ready";
+  if (probe.health?.ok && session === "ready") return "ready";
   // A finished start whose server is busy (mlx_lm.server handles one request at a time) is loading, following D-08.
   return session === "ready" ? "loading" : "not answering";
 }
@@ -103,7 +133,7 @@ function sessionReason(view: StatusView, where: string): string {
     case "loading":
       return "busy or not answering yet";
     case "down":
-      return "the server this session started is not answering";
+      return view.healthReason ?? "the server this session started is not answering";
     case "not answering":
       return "accepts connections but does not answer /v1/models";
   }
@@ -121,7 +151,7 @@ function formatSession(view: StatusView, launch: Launch, where: string): string 
 
 /** A server this session did not start: only the port, the health and what it serves are known. */
 function formatForeign(view: StatusView, where: string): string {
-  if (view.health === "down") return `status: down (nothing is listening on ${where})`;
+  if (view.health === "down") return `status: down (${view.healthReason ?? `nothing is listening on ${where}`})`;
   if (view.health === "not answering") {
     return `status: not answering (${where} accepts connections but does not answer /v1/models; not started by this session)`;
   }

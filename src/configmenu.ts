@@ -80,7 +80,7 @@ export interface ConfigMenuOptions {
   /** The global config file, the only file the menu ever writes (D-18). */
   path: string;
   /** Whether a server of this session is running, so a saved notice can point to /mlx-restart (D-22). */
-  serverRunning: boolean;
+  serverRunning: boolean | (() => boolean);
 }
 
 /** A bound on the rounds of the top menu, so a UI that always gives the same answer cannot keep the command running forever. */
@@ -160,7 +160,8 @@ export async function runConfigMenu(options: ConfigMenuOptions): Promise<void> {
       return "unchanged";
     }
     const created = outcome.created ? ` The config file ${shown(path, 200)} was created.` : "";
-    const running = options.serverRunning ? " A server is running: run /mlx-restart to apply it." : "";
+    const isRunning = typeof options.serverRunning === "function" ? options.serverRunning() : options.serverRunning;
+    const running = isRunning ? " A server is running: run /mlx-restart to apply it." : "";
     report(`${saved} The change takes effect on the next /mlx-start.${running}${created}${after}`, "info");
     return "saved";
   }
@@ -196,7 +197,12 @@ export async function runConfigMenu(options: ConfigMenuOptions): Promise<void> {
       if (answers[answer] === ACTION.remove) {
         remove = true;
       } else {
-        const typed = await dialogs.input(heading, isSet ? shownValue(current) : undefined);
+        const placeholder = isSet
+          ? (key.row.kind === "string" || key.row.kind === "path" || key.row.kind === "enum") && typeof current === "string"
+            ? current
+            : shownValue(current)
+          : undefined;
+        const typed = await dialogs.input(heading, placeholder);
         if (typed === undefined) return "stay";
         const converted = convertInput(key.row, typed);
         if (!converted.ok) {
@@ -364,7 +370,7 @@ export async function runConfigMenu(options: ConfigMenuOptions): Promise<void> {
     const tree = currentTree();
     const names = profileNames(tree, model);
     if (names.length === 0) {
-      report(`Model ${shown(model)} has no profiles: add a profile first.`, "info");
+      report(`Model ${modelNamesNow().label(model)} has no profiles: add a profile first.`, "info");
       return "stay";
     }
     const current = defaultProfileOf(tree, model);
@@ -373,7 +379,7 @@ export async function runConfigMenu(options: ConfigMenuOptions): Promise<void> {
     if (chosen === undefined) return "stay";
     if (chosen >= names.length) {
       return stepOf(
-        write((draft) => setDefaultProfile(draft, model, undefined), `Saved: the default profile${ofModel(model)} was removed.`, `model ${shown(model)} has no default profile.`),
+        write((draft) => setDefaultProfile(draft, model, undefined), `Saved: the default profile${ofModel(model)} was removed.`, `model ${modelNamesNow().label(model)} has no default profile.`),
       );
     }
     const name = names[chosen];

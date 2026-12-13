@@ -9,9 +9,10 @@ export const DEFAULT_MODEL_ID = "mlx-community/Qwen3-4B-Instruct-2507-4bit";
 /** The package index /mlx-init installs from when no setting names another. */
 export const DEFAULT_PIP_INDEX = "https://pypi.org/simple/";
 
-/** The OpenAI-style base URL for a host and port. A bare IPv6 host is bracketed. Callers append "/models" etc. */
+/** The OpenAI-style base URL for a host and port. Wildcard hosts map to loopback; a bare IPv6 host is bracketed. Callers append "/models" etc. */
 export function deriveBaseUrl(host: string, port: number): string {
-  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const mapped = host === "0.0.0.0" ? "127.0.0.1" : host === "::" || host === "[::]" ? "[::1]" : host;
+  const urlHost = mapped.includes(":") && !mapped.startsWith("[") ? `[${mapped}]` : mapped;
   return `http://${urlHost}:${port}/v1`;
 }
 
@@ -56,7 +57,7 @@ export function resolveAgentDir({ getAgentDir, env, home }: AgentDirDeps): strin
       // fall through to the env/home rules rather than failing the import
     }
   }
-  const fromEnv = env.PI_CODING_AGENT_DIR;
+  const fromEnv = env.PI_CODING_AGENT_DIR?.trim();
   if (fromEnv) {
     if (fromEnv === "~") return home;
     if (fromEnv.startsWith("~/")) return join(home, fromEnv.slice(2));

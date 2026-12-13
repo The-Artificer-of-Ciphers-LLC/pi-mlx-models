@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomicfile.js";
 import { cleanLabel, clipDiagnostic } from "./diagnostic.js";
@@ -78,16 +78,33 @@ const unreadable = (reason: string): LastLaunchRead => ({ state: "unreadable", r
  */
 export function readLastLaunch(path: string): LastLaunchRead {
   let bytes: Buffer;
+  let fd: number | undefined;
   try {
-    const info = statSync(path);
+    fd = openSync(path, "r");
+    const info = fstatSync(fd);
     if (!info.isFile()) return unreadable("is not a regular file");
     if (info.size > MAX_LAST_LAUNCH_BYTES) return unreadable("is larger than 8 KiB");
-    bytes = readFileSync(path);
+    const buf = Buffer.alloc(MAX_LAST_LAUNCH_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, null);
+      if (n <= 0) break;
+      total += n;
+    }
+    bytes = buf.subarray(0, total);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return { state: "absent" };
     const shown = typeof code === "string" ? clipDiagnostic(cleanLabel(code), 40, "start") : "";
     return unreadable(shown === "" ? "cannot be read" : `cannot be read (${shown})`);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Nothing more to do with a descriptor that will not close.
+      }
+    }
   }
   // The file may have grown between the stat and the read.
   if (bytes.length > MAX_LAST_LAUNCH_BYTES) return unreadable("is larger than 8 KiB");

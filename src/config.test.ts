@@ -31,8 +31,11 @@ test("the default port is 8080", () => {
   assert.equal(DEFAULT_PORT, 8080);
 });
 
-test("deriveBaseUrl ends in /v1 and brackets a bare IPv6 host", () => {
+test("deriveBaseUrl ends in /v1, maps wildcard hosts to loopback and brackets a bare IPv6 host", () => {
   assert.equal(deriveBaseUrl("127.0.0.1", 8080), "http://127.0.0.1:8080/v1");
+  assert.equal(deriveBaseUrl("0.0.0.0", 8080), "http://127.0.0.1:8080/v1");
+  assert.equal(deriveBaseUrl("::", 8080), "http://[::1]:8080/v1");
+  assert.equal(deriveBaseUrl("[::]", 8080), "http://[::1]:8080/v1");
   assert.equal(deriveBaseUrl("::1", 9123), "http://[::1]:9123/v1");
   assert.equal(deriveBaseUrl("[::1]", 9123), "http://[::1]:9123/v1");
 });
@@ -90,8 +93,9 @@ test("resolveAgentDir expands ~ and ~/ against home", () => {
   assert.equal(resolveAgentDir({ env: { PI_CODING_AGENT_DIR: "~/a" }, home: "/home/u" }), join("/home/u", "a"));
 });
 
-test("resolveAgentDir falls back to ~/.pi/agent with nothing configured", () => {
+test("resolveAgentDir falls back to ~/.pi/agent with nothing configured or whitespace-only env", () => {
   assert.equal(resolveAgentDir({ env: {}, home: "/home/u" }), join("/home/u", ".pi", "agent"));
+  assert.equal(resolveAgentDir({ env: { PI_CODING_AGENT_DIR: "   \t  " }, home: "/home/u" }), join("/home/u", ".pi", "agent"));
 });
 
 test("resolveAgentDir falls back to env/home rules when getAgentDir throws", () => {
