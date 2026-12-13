@@ -5,7 +5,21 @@
  */
 
 /** The sampling keys in schema order; the names are the config keys under `model.sampling`. */
-export const SAMPLING_KEYS = ["temperature", "topP", "topK", "minP", "repetitionPenalty", "maxTokens", "stop", "seed"] as const;
+export const SAMPLING_KEYS = [
+  "temperature",
+  "topP",
+  "topK",
+  "minP",
+  "repetitionPenalty",
+  "presencePenalty",
+  "frequencyPenalty",
+  "repetitionContextSize",
+  "xtcProbability",
+  "xtcThreshold",
+  "maxTokens",
+  "stop",
+  "seed",
+] as const;
 
 export type SamplingKey = (typeof SAMPLING_KEYS)[number];
 
@@ -16,6 +30,11 @@ export interface SamplingValues {
   topK?: number;
   minP?: number;
   repetitionPenalty?: number;
+  presencePenalty?: number;
+  frequencyPenalty?: number;
+  repetitionContextSize?: number;
+  xtcProbability?: number;
+  xtcThreshold?: number;
   maxTokens?: number;
   stop?: string | string[];
   seed?: number;
@@ -25,6 +44,7 @@ export interface SamplingValues {
 export interface RequestOverrides {
   sampling: SamplingValues;
   chatTemplateArgs?: { readonly [key: string]: unknown };
+  adapterPath?: string;
 }
 
 /** The launch made in this session: the model id it served and what to write into that model's requests. */
@@ -69,13 +89,28 @@ export function applyRequestOverrides(payload: unknown, active: ActiveLaunch): R
   if (sampling.topK !== undefined) set("top_k", sampling.topK);
   if (sampling.minP !== undefined) set("min_p", sampling.minP);
   if (sampling.repetitionPenalty !== undefined) set("repetition_penalty", sampling.repetitionPenalty);
+  if (sampling.presencePenalty !== undefined) set("presence_penalty", sampling.presencePenalty);
+  if (sampling.frequencyPenalty !== undefined) set("frequency_penalty", sampling.frequencyPenalty);
+  if (sampling.repetitionContextSize !== undefined) set("repetition_context_size", sampling.repetitionContextSize);
+  if (sampling.xtcProbability !== undefined) set("xtc_probability", sampling.xtcProbability);
+  if (sampling.xtcThreshold !== undefined) set("xtc_threshold", sampling.xtcThreshold);
   if (sampling.stop !== undefined) set("stop", Array.isArray(sampling.stop) ? [...sampling.stop] : sampling.stop);
   if (sampling.seed !== undefined) set("seed", sampling.seed);
   if (sampling.maxTokens !== undefined) {
-    // pi-ai sends max_completion_tokens for a local URL and mlx-lm reads it first; the older name is also overwritten when
-    // pi sent it, so the limit cannot lose to pi's own value (Pitfall 1).
-    set("max_completion_tokens", sampling.maxTokens);
-    if (Object.prototype.hasOwnProperty.call(payload, "max_tokens")) set("max_tokens", sampling.maxTokens);
+    const hasCompletion = Object.prototype.hasOwnProperty.call(payload, "max_completion_tokens");
+    const hasMaxTokens = Object.prototype.hasOwnProperty.call(payload, "max_tokens");
+    const existingCompletion = typeof payload.max_completion_tokens === "number" ? payload.max_completion_tokens : undefined;
+    const existingTokens = typeof payload.max_tokens === "number" ? payload.max_tokens : undefined;
+    const existing =
+      existingCompletion !== undefined && existingTokens !== undefined
+        ? Math.min(existingCompletion, existingTokens)
+        : (existingCompletion ?? existingTokens);
+    const limit = existing !== undefined ? Math.min(existing, sampling.maxTokens) : sampling.maxTokens;
+    if (hasCompletion || !hasMaxTokens) set("max_completion_tokens", limit);
+    if (hasMaxTokens) set("max_tokens", limit);
+  }
+  if (active.request.adapterPath !== undefined && active.request.adapterPath !== "") {
+    set("adapters", active.request.adapterPath);
   }
   if (chatTemplateArgs !== undefined && Object.keys(chatTemplateArgs).length > 0) {
     result.chat_template_kwargs = JSON.parse(JSON.stringify(chatTemplateArgs)) as unknown;

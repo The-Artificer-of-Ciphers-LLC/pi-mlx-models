@@ -44,10 +44,13 @@ From npm:
 pi install npm:@taoc/pi-mlx-models
 ```
 
-From GitHub:
+From source (since `dist/` is not checked into git):
 
 ```bash
-pi install git:github.com/The-Artificer-of-Ciphers-LLC/pi-mlx-models
+git clone https://github.com/The-Artificer-of-Ciphers-LLC/pi-mlx-models.git
+cd pi-mlx-models
+npm install && npm run build
+pi install .
 ```
 
 ## Quick start

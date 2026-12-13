@@ -24,7 +24,7 @@ interface SessionOptions {
   select?: Array<string | number | undefined>;
   input?: Array<string | undefined>;
   confirm?: boolean | ((title: string, message: string) => boolean);
-  serverRunning?: boolean;
+  serverRunning?: boolean | (() => boolean);
   hasUI?: boolean;
   /** Put the config file in a directory that does not exist yet. */
   nested?: boolean;
@@ -1304,4 +1304,24 @@ test("configmenu IN-01: ctx.ui.notify receives the notice exactly as built, and 
   assert.ok(tops[1].title.includes(declined.notes[0].message), tops[1].title);
   assert.equal(tops[1].title.includes("secret"), false, tops[1].title);
   declined.assertScriptsUsed();
+});
+
+test("configmenu passes unquoted placeholder for string/path/enum rows and supports serverRunning callback", async (t) => {
+  let running = true;
+  let seenPlaceholder: string | undefined;
+  const s = session(t, {
+    file: { defaultModel: "qwen3_4b" },
+    serverRunning: () => running,
+    select: [MENU.general, "defaultModel", ACTION.set, MENU.done],
+    ui: {
+      input: async (_title, placeholder) => {
+        seenPlaceholder = placeholder;
+        return "org/other";
+      },
+    },
+  });
+  await s.run();
+  assert.equal(seenPlaceholder, "qwen3_4b");
+  assert.ok(s.notes[0]?.message.includes("A server is running: run /mlx-restart"));
+  s.assertScriptsUsed();
 });

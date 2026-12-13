@@ -48,3 +48,17 @@ test("status without progress renders a spinner", () => {
   assert.match(statuses.at(-1)!, /^\[█░{15}\] Waiting$/);
   progress.stop();
 });
+
+test("clear disposes the progress instance so subsequent calls are no-ops", () => {
+  const { progress, widgets, statuses } = setup();
+  progress.clear();
+  const widgetCount = widgets.length;
+  const statusCount = statuses.length;
+  progress.update(0, { state: "active" });
+  progress.activate(1, "detail");
+  progress.done(1);
+  progress.fail(2, "err");
+  progress.status("Working");
+  assert.equal(widgets.length, widgetCount);
+  assert.equal(statuses.length, statusCount);
+});

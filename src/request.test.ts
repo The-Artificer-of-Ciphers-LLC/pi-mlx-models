@@ -25,6 +25,11 @@ const ONE_FIELD: ReadonlyArray<[key: keyof SamplingValues, field: string, config
   ["topK", "top_k", 5, 50],
   ["minP", "min_p", 0.1, 0],
   ["repetitionPenalty", "repetition_penalty", 1.1, 1],
+  ["presencePenalty", "presence_penalty", 0.5, 0],
+  ["frequencyPenalty", "frequency_penalty", 0.5, 0],
+  ["repetitionContextSize", "repetition_context_size", 64, 20],
+  ["xtcProbability", "xtc_probability", 0.2, 0],
+  ["xtcThreshold", "xtc_threshold", 0.1, 0],
   ["seed", "seed", 1, 99],
 ];
 
@@ -64,6 +69,32 @@ test("maxTokens adds max_completion_tokens when the payload has neither, and doe
   const result = rewritten(base(), samplingOf({ maxTokens: 256 }));
   assert.equal(result.max_completion_tokens, 256);
   assert.equal("max_tokens" in result, false);
+});
+
+test("maxTokens writes only max_tokens when the payload only has max_tokens", () => {
+  const result = rewritten(base({ max_tokens: 4096 }), samplingOf({ maxTokens: 256 }));
+  assert.equal(result.max_tokens, 256);
+  assert.equal("max_completion_tokens" in result, false);
+});
+
+test("maxTokens preserves Pi's smaller numeric max_completion_tokens or max_tokens instead of raising it", () => {
+  const withCompletion = rewritten(base({ max_completion_tokens: 128 }), samplingOf({ maxTokens: 256 }));
+  assert.equal(withCompletion.max_completion_tokens, 128);
+  assert.equal("max_tokens" in withCompletion, false);
+
+  const withTokens = rewritten(base({ max_tokens: 64 }), samplingOf({ maxTokens: 256 }));
+  assert.equal(withTokens.max_tokens, 64);
+  assert.equal("max_completion_tokens" in withTokens, false);
+
+  const withBoth = rewritten(base({ max_completion_tokens: 8192, max_tokens: 100 }), samplingOf({ maxTokens: 256 }));
+  assert.equal(withBoth.max_completion_tokens, 100);
+  assert.equal(withBoth.max_tokens, 100);
+});
+
+test("adapterPath sets adapters when non-empty and leaves it unset when empty or absent", () => {
+  const withAdapter = rewritten(base(), activeOf({ adapterPath: "/tmp/adapters" }));
+  assert.equal(withAdapter.adapters, "/tmp/adapters");
+  assert.deepEqual(applyRequestOverrides(base(), activeOf({ adapterPath: "" })), { kind: "unchanged" });
 });
 
 // ---- what is not configured stays as pi sent it ----
@@ -155,6 +186,11 @@ test("every model.sampling row's requestField is a field the rewrite writes", ()
     topK: 5,
     minP: 0.1,
     repetitionPenalty: 1.1,
+    presencePenalty: 0.5,
+    frequencyPenalty: 0.5,
+    repetitionContextSize: 64,
+    xtcProbability: 0.2,
+    xtcThreshold: 0.1,
     maxTokens: 100,
     stop: "x",
     seed: 1,

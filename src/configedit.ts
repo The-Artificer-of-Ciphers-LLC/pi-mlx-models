@@ -126,11 +126,18 @@ export function editConfig(path: string, change: (draft: ConfigTree) => ConfigTr
 
   const checked = prepareSettings({ global: { state: "ok", data: result }, env: {} });
   if (!checked.ok) {
-    return {
-      ok: false,
-      kind: "invalid",
-      message: `the change was not saved because the file would be invalid; some of the problems below may already have been in the file:\n${formatConfigErrors(checked.errors)}`,
-    };
+    const beforeChecked = file.state === "ok" ? prepareSettings({ global: file, env: {} }) : { ok: true as const };
+    const canImprove =
+      !beforeChecked.ok &&
+      checked.errors.length < beforeChecked.errors.length &&
+      checked.errors.every((error) => beforeChecked.errors.includes(error));
+    if (!canImprove) {
+      return {
+        ok: false,
+        kind: "invalid",
+        message: `the change was not saved because the file would be invalid; some of the problems below may already have been in the file:\n${formatConfigErrors(checked.errors)}`,
+      };
+    }
   }
 
   // Compared as data, not as text, so a hand-formatted file is not rewritten by an edit that changes nothing.
@@ -181,11 +188,7 @@ const belowModel = (row: SettingDef): string[] => row.path.split(".").slice(1);
  * limits rows, which the file reader accepts inside a profile only; a profile takes every per-model row (Pitfall 5).
  */
 export function editableKeys(scope: ConfigScope): EditableKey[] {
-  const rows = SETTINGS.filter((row) => {
-    if (scope === "global") return row.perModel !== true;
-    if (row.perModel !== true) return false;
-    return scope === "profile" || !row.path.startsWith(LIMITS_PREFIX);
-  });
+  const rows = SETTINGS.filter((row) => (scope === "global" ? row.perModel !== true : row.perModel === true));
   return rows.map((row) => ({ row, path: row.path, label: scope === "modelEntry" || scope === "profile" ? belowModel(row).join(".") : row.path }));
 }
 
@@ -251,14 +254,24 @@ export function convertInput(row: SettingDef, text: string): Converted {
       value = trimmed;
       break;
     case "list": {
+      if (row.path === "model.sampling.stop") {
+        // The file accepts one string here; preserve raw whitespace (e.g. "\n", "User: ") and fall back to raw text when
+        // bracketed input (e.g. "[/INST]", "[DONE]") is not a JSON array of strings.
+        if (text === "") return fail;
+        if (trimmed.startsWith("[")) {
+          const parsed = parseJson(trimmed);
+          if (parsed !== undefined && Array.isArray(parsed.value) && parsed.value.every((entry) => typeof entry === "string")) {
+            value = parsed.value;
+            break;
+          }
+        }
+        value = text;
+        break;
+      }
       if (trimmed.startsWith("[")) {
         const parsed = parseJson(trimmed);
         if (parsed === undefined || !Array.isArray(parsed.value)) return fail;
         value = parsed.value;
-      } else if (row.path === "model.sampling.stop") {
-        // The file accepts one string here, so text that is not a JSON array is a single stop sequence.
-        if (trimmed === "") return fail;
-        value = trimmed;
       } else {
         const entries = trimmed.split(",").map((entry) => entry.trim());
         if (entries.some((entry) => entry === "")) return fail;
@@ -273,7 +286,9 @@ export function convertInput(row: SettingDef, text: string): Converted {
       break;
     }
   }
-  return row.check(value).ok ? { ok: true, value } : fail;
+  const checked = row.check(value);
+  if (!checked.ok) return fail;
+  return { ok: true, value: row.path === "server.allowedOrigins" || row.kind === "jsonObject" ? value : checked.value };
 }
 
 /**
@@ -373,8 +388,9 @@ export function defaultProfileOf(tree: ConfigTree, model: string): string | unde
   return typeof chosen === "string" ? chosen : undefined;
 }
 
-/** A copy of `tree` with an empty profile, and the model entry that holds it when there is none. An existing profile is replaced. */
+/** A copy of `tree` with an empty profile if none exists yet, and the model entry that holds it when there is none. */
 export function createProfile(tree: ConfigTree, model: string, profile: string): ConfigTree {
+  if (isObject(getAt(tree, [MODELS_KEY, model, PROFILES_KEY, profile]))) return tree;
   return setAt(tree, [MODELS_KEY, model, PROFILES_KEY, profile], {});
 }
 
@@ -504,13 +520,20 @@ export function renderConfig(file: LayerFile, path: string): string {
   if (lines.length === 1) lines.push("Nothing is set in this file.");
 
   const checked = prepareSettings({ global: file, env: {} });
-  if (checked.ok) {
+  const problems: string[] = checked.ok ? [] : [...checked.errors];
+  for (const key of keys) {
+    const defaultProfile = defaultProfileOf(file.data, key);
+    if (defaultProfile !== undefined && !profileNames(file.data, key).includes(defaultProfile)) {
+      problems.push(`models[${JSON.stringify(viewText(key))}].defaultProfile: profile ${viewText(JSON.stringify(defaultProfile))} is not defined for this model`);
+    }
+  }
+  if (problems.length === 0) {
     lines.push("No problems found.");
   } else {
     lines.push("Problems");
     // These lines already have credentials hidden by the validation; hiding them again by position would damage them.
-    for (const error of checked.errors.slice(0, MAX_VIEW_LINES)) lines.push(`  ${clipDiagnostic(cleanLabel(error), 300, "start")}`);
-    const more = checked.errors.length - MAX_VIEW_LINES;
+    for (const error of problems.slice(0, MAX_VIEW_LINES)) lines.push(`  ${clipDiagnostic(cleanLabel(error), 300, "start")}`);
+    const more = problems.length - MAX_VIEW_LINES;
     if (more > 0) lines.push(`  and ${more} more problem${more === 1 ? "" : "s"}`);
   }
   return lines.join("\n");

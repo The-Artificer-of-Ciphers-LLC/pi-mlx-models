@@ -102,8 +102,8 @@ The **Flag** column is the `mlx_lm.server` flag the setting becomes. Host and po
 | `server.prefillStepSize` | integer of at least 1 | none | `--prefill-step-size` | `--prefill-step-size` | | |
 | `server.promptCacheSize` | integer of at least 1 | none | `--prompt-cache-size` | `--prompt-cache-size` | | |
 | `server.promptCacheBytes` | integer number of bytes, at least 1 | none | `--prompt-cache-bytes` | `--prompt-cache-bytes` | | |
-| `server.kvBits` | integer from 2 to 8 | none | `--kv-bits` | `--kv-bits` | | |
-| `server.kvGroupSize` | integer of at least 1 | none | `--kv-group-size` | `--kv-group-size` | | |
+| `server.kvBits` | one of `2`, `3`, `4`, `5`, `6`, `8` (`7` is rejected) | none | `--kv-bits` | `--kv-bits` | | |
+| `server.kvGroupSize` | one of `32`, `64`, `128` | none | `--kv-group-size` | `--kv-group-size` | | |
 | `server.quantizedKvStart` | integer of at least 0 | none | `--quantized-kv-start` | `--quantized-kv-start` | | |
 | `model.adapterPath` | non-empty path | none | `--adapter-path` | `--adapter-path` | | |
 | `model.draftModel` | non-empty model id | none | `--draft-model` | `--draft-model` | | |
@@ -116,6 +116,11 @@ The **Flag** column is the `mlx_lm.server` flag the setting becomes. Host and po
 | `model.sampling.topK` | integer of at least 0 | none | `--top-k` | | | |
 | `model.sampling.minP` | number from 0 to 1 | none | `--min-p` | | | |
 | `model.sampling.repetitionPenalty` | number above 0 | none | none (request only) | | | |
+| `model.sampling.presencePenalty` | number from -2 to 2 | none | none (request only) | | | |
+| `model.sampling.frequencyPenalty` | number from -2 to 2 | none | none (request only) | | | |
+| `model.sampling.repetitionContextSize` | integer of at least 1 | none | none (request only) | | | |
+| `model.sampling.xtcProbability` | number from 0 to 1 | none | none (request only) | | | |
+| `model.sampling.xtcThreshold` | number from 0 to 1 | none | none (request only) | | | |
 | `model.sampling.maxTokens` | integer of at least 1 | none | `--max-tokens` | | | |
 | `model.sampling.stop` | a non-empty string, or a list of 1 to 4 non-empty strings of at most 256 characters each | none | none (request only) | | | |
 | `model.sampling.seed` | integer | none | none (request only) | | | |
@@ -130,9 +135,9 @@ The **Flag** column is the `mlx_lm.server` flag the setting becomes. Host and po
 | `mlxLm.version` | the word `latest` or an exact version such as `0.32.2` | `latest` | | | | `PI_MLX_MODELS_MLX_LM_VERSION` |
 | `mlxLm.pipIndex` | `https` URL without credentials, spaces, a query string or a fragment (`http` only for a loopback host) | `https://pypi.org/simple/` | | | | `PI_MLX_MODELS_PIP_INDEX` |
 
-The eight `model.sampling.*` rows can only be set in a file, either in a `model` block, a `models` entry or a profile; they have no `/mlx-start` flag, pi flag or environment variable. See [Sampling and profiles](#sampling-and-profiles).
+The thirteen `model.sampling.*` rows can only be set in a file, either in a `model` block, a `models` entry or a profile; they have no `/mlx-start` flag, pi flag or environment variable. See [Sampling and profiles](#sampling-and-profiles).
 
-The four `model.limits.*` rows are written inside a profile only, as a `limits` object; they are not allowed in the `model` block or in a `models` entry, and they have no `/mlx-start` flag, pi flag or environment variable. They change what pi is told about a model and never reach the server's command line or a request. `provider.listAllModels` can only be set in a file, the global one or the project one, and has no flag or environment variable. See [Model metadata and the model list](#model-metadata-and-the-model-list).
+The four `model.limits.*` rows can be set as a `limits` object in the `model` block, a `models` entry or a profile, and they have no `/mlx-start` flag, pi flag or environment variable. They change what pi is told about a model and never reach the server's command line or a request. `provider.listAllModels` can only be set in a file, the global one or the project one, and has no flag or environment variable. See [Model metadata and the model list](#model-metadata-and-the-model-list).
 
 `autoStart` is read from the global file and the environment only. A project file may not set it, with either value; see [Settings that ask for permission](#settings-that-ask-for-permission) and [Auto-start](#auto-start).
 
@@ -188,7 +193,7 @@ Eight `server` keys tune throughput and memory. They have no default of their ow
 
 mlx-lm 0.31.0 was yanked from PyPI because of a KV cache cross-contamination bug, so 0.31.1 is the first usable release for the prefill and prompt cache flags. An install that lacks a flag skips it with a notice; see [Flags the installed mlx-lm does not support](#flags-the-installed-mlx-lm-does-not-support).
 
-Checks are sanity checks only: values are integers, at least 1 (`quantizedKvStart` at least 0), and `kvBits` is from 2 to 8. There is no upper bound, because mlx-lm decides what the hardware can take. `promptCacheBytes` is a plain integer number of bytes, for example `8589934592` for 8 GiB; size words such as `8GB` are not accepted.
+Checks are sanity checks only: concurrency, prefill, prompt cache and `quantizedKvStart` values are integers, at least 1 (`quantizedKvStart` at least 0), while `kvBits` must be one of `2`, `3`, `4`, `5`, `6`, `8` (`7` is rejected) and `kvGroupSize` must be one of `32`, `64`, `128`. There is no upper bound on concurrency or cache sizes, because mlx-lm decides what the hardware can take. `promptCacheBytes` is a plain integer number of bytes, for example `8589934592` for 8 GiB; size words such as `8GB` are not accepted.
 
 ### Quantized KV cache
 
@@ -201,11 +206,9 @@ KV quantization (--kv-bits 4, global file): Disables batching, so requests are s
 - `decodeConcurrency` or `promptConcurrency` above 1 together with `kvBits` still launches. The warning adds that they have no effect while `--kv-bits` is set, for example `--decode-concurrency 2 has no effect while --kv-bits is set.`
 - `kvGroupSize` or `quantizedKvStart` without `kvBits` still launches. One info note says the flag has no effect without `--kv-bits`.
 
-Limits that MLX enforces and the extension does not check:
+Limits that MLX enforces at runtime:
 
-- `kvBits` 7 is rejected by MLX.
-- `kvGroupSize` must be 32, 64 or 128.
-- Quantization starts only after `quantizedKvStart` tokens (5000 by default), so a bad pair of values fails on the first long prompt and not at launch. The server's own error is shown.
+- Quantization starts only after `quantizedKvStart` tokens (5000 by default), so an incompatible pair of values or an unsupported model fails on the first long prompt and not at launch. The server's own error is shown.
 
 ## mlx-lm version and install source
 
@@ -263,9 +266,11 @@ Values replace each other, except `chatTemplateArgs` and `sampling`: objects fro
 
 Paths: `~` is your home directory, and a relative path is relative to pi's working directory.
 
-Limits:
+Limits and forwarding:
 
 - A chat template file must be a regular file of at most 64 KiB containing non-empty UTF-8 text. Its text, not its path, is passed to the server.
+- In a project file (including a project profile), both `chatTemplate` and `adapterPath` must resolve inside the project directory.
+- `adapterPath` is passed to the server as `--adapter-path` and also forwarded per request (and during warm-up) as `adapters`.
 - `chatTemplateArgs` is at most 16 KiB, after merging.
 
 ## Sampling and profiles
@@ -274,7 +279,7 @@ Sampling settings and named profiles set how a model answers. A step-by-step gui
 
 ### Sampling
 
-The `sampling` object holds eight keys. It is a per-model option: it can be set in the `model` block, in a `models` entry or in a profile.
+The `sampling` object holds thirteen keys. It is a per-model option: it can be set in the `model` block, in a `models` entry or in a profile.
 
 | Key | OpenAI request field | Server flag |
 |-----|----------------------|-------------|
@@ -283,11 +288,16 @@ The `sampling` object holds eight keys. It is a per-model option: it can be set 
 | `topK` | `top_k` | `--top-k` |
 | `minP` | `min_p` | `--min-p` |
 | `repetitionPenalty` | `repetition_penalty` | none |
+| `presencePenalty` | `presence_penalty` | none |
+| `frequencyPenalty` | `frequency_penalty` | none |
+| `repetitionContextSize` | `repetition_context_size` | none |
+| `xtcProbability` | `xtc_probability` | none |
+| `xtcThreshold` | `xtc_threshold` | none |
 | `maxTokens` | `max_completion_tokens` (and `max_tokens` when pi sent that name) | `--max-tokens` |
 | `stop` | `stop` | none |
 | `seed` | `seed` | none |
 
-- One value feeds both places. A key that has a server flag is passed to the server as the launch default and is also written into the requests pi sends to that server. `repetitionPenalty`, `stop` and `seed` have no server flag, so they only reach requests; the start message lists them on the `request:` line.
+- One value feeds both places. A key that has a server flag is passed to the server as the launch default and is also written into the requests pi sends to that server. `repetitionPenalty`, `presencePenalty`, `frequencyPenalty`, `repetitionContextSize`, `xtcProbability`, `xtcThreshold`, `stop` and `seed` have no server flag, so they only reach requests; the start message lists them on the `request:` line.
 - A server flag that the installed mlx-lm lacks is skipped with the usual notice (see [Flags the installed mlx-lm does not support](#flags-the-installed-mlx-lm-does-not-support)). The request value still applies.
 - Sampling is merged in this order, lowest first: the `model` block, the `models` entry, the profile. Each layer is merged key by key, and a `stop` list replaces the lower list whole.
 
@@ -298,7 +308,7 @@ A profile is a named set of per-model options for one model.
 - **Where.** A profile lives in the `profiles` object of a `models` entry, keyed by a preset key or a model id, in either file. It is not allowed in the `model` block. A profile is reachable only for the model of its entry. When a preset key entry and a model id entry both define the same profile name, the two are merged key by key, and the model id entry's value wins for a key both set. A key only the preset key entry sets is kept. The same merge applies across the global and project files, where the project file's value wins.
 - **What it may hold.** The keys of the `model` block (`adapterPath`, `draftModel`, `numDraftTokens`, `chatTemplate`, `useDefaultChatTemplate`, `chatTemplateArgs`), a `sampling` object, and a `limits` object. Each profile is flat.
 - **What it may not hold.** Every `server` key (`port`, `host`, `logLevel`, `allowedOrigins`, `trustRemoteCode`, the concurrency, cache and KV cache keys), a nested `profiles` object, and `extends`. Any key inside `limits` other than the four listed below is refused too. The start is refused with a message that names the key and the file.
-- **limits.** Every profile may carry an optional flat `limits` object with up to four keys: `contextWindow`, `maxTokens`, `reasoning` and `input`. They set what pi is told about the model and are described in [Model metadata and the model list](#model-metadata-and-the-model-list). `limits` anywhere other than inside a profile is an unknown key; in the `model` block or a `models` entry the message says it belongs inside a profile.
+- **limits.** A flat `limits` object with up to four keys (`contextWindow`, `maxTokens`, `reasoning` and `input`) can be set in the `model` block, a `models` entry or a profile. They set what pi is told about the model and are described in [Model metadata and the model list](#model-metadata-and-the-model-list).
 - **Names.** 1 to 64 characters: letters, digits, `.`, `_` and `-`, starting with a letter or digit.
 
 Choosing a profile:
@@ -320,13 +330,13 @@ Layering, from highest precedence to lowest, per key:
 3. Project file settings (`model`, then the `models` entries)
 4. Global file settings (the same)
 
-A project file may define profiles under the same rules as its `model` block: a `chatTemplate` in a project profile must point inside the project directory, and a profile cannot hold the settings that ask for permission (see [Settings that ask for permission](#settings-that-ask-for-permission)), because those are `server` keys. Choosing a profile adds no confirmation dialog.
+A project file may define profiles under the same rules as its `model` block: `chatTemplate` and `adapterPath` in a project profile must point inside the project directory, and a profile cannot hold the settings that ask for permission (see [Settings that ask for permission](#settings-that-ask-for-permission)), because those are `server` keys. Choosing a profile adds no confirmation dialog.
 
 ### Request settings
 
 pi sends each request to the launched model itself. A hook changes that request before it is sent.
 
-- **Fields written.** `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `stop`, `seed`, the output limit as `max_completion_tokens` (and also `max_tokens` when pi sent a field of that name), and `chat_template_kwargs`.
+- **Fields written.** `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `repetition_context_size`, `xtc_probability`, `xtc_threshold`, `stop`, `seed`, the output limit as `max_completion_tokens` (and also `max_tokens` when pi sent a field of that name), `adapters` (when `adapterPath` is set), and `chat_template_kwargs`.
 - **Configured values win.** A configured value overwrites the same field of pi's request. A field that no source sets is left as pi sent it.
 - **One source of chat template arguments.** When the merged `chatTemplateArgs` is not empty, the hook replaces pi's `chat_template_kwargs` with them (it does not merge) and removes pi's `reasoning_effort`, so that exactly one setting about thinking remains. When no `chatTemplateArgs` is configured, pi's `chat_template_kwargs` and `reasoning_effort` are not touched. The same object is also passed to the server as `--chat-template-args` at launch.
 - **What the hook leaves alone.** Requests to any provider other than `pi-mlx-models`, requests for a model id other than the launched one (for example after switching with `/model`), and every request while no launch has been made in this session (a server started elsewhere, or after `/mlx-stop` or when the session ends). Requests made while a new `/mlx-start` is still starting are also left alone, because the values of the previous launch end when the new start begins. A request for this provider whose model id is not the launched one is left unchanged, and a warning that names the launched model id is shown once per session, because the profile and sampling settings did not reach the server.
@@ -343,7 +353,7 @@ pi needs four facts about each model it lists: the context window, the output li
 
 ### What pi is told about a model
 
-| Value | Where it comes from | Default | Override (inside a profile) |
+| Value | Where it comes from | Default | Override (in `limits`) |
 |-------|---------------------|---------|-----------------------------|
 | Context window | The model's own `config.json`; see [Context window](#context-window) | 32768 when it cannot be read | `limits.contextWindow` |
 | Output limit | A quarter of the context window, at most 8192 (32768 for a reasoning model), at least 1; see [Output limit](#output-limit) | as described | `limits.maxTokens` |
@@ -490,7 +500,7 @@ A loopback host is `127.0.0.1`, `localhost` or `::1`. Everything else is non-loo
 | `server.trustRemoteCode: true` | The start is refused. | Asks for confirmation. |
 | `server.host` that is non-loopback | The start is refused. | Asks for confirmation. |
 | `baseUrl` that is non-loopback | The start is refused. | Asks for confirmation. |
-| `server.allowedOrigins` (any non-empty list) | The start is refused. | Accepted without a dialog at start. `/mlx-config` asks before it saves it. |
+| `server.allowedOrigins` (any non-empty list) | The start is refused. | Asks for confirmation at start (`mlx_lm.server` defaults to `*` when `--allowed-origins` is not passed). |
 | `mlxLm.pipIndex` | `/mlx-init` and `/mlx-start` are refused. | Accepted without a dialog from the global file, the environment or the `/mlx-init` flag. |
 | `autoStart` | Refused with either value, `true` or `false`. The message names the global file and `PI_MLX_MODELS_AUTO_START`. | Accepted without a dialog from the global file or the environment. `/mlx-config` asks before it saves `true`. See [Auto-start](#auto-start). |
 
@@ -573,7 +583,7 @@ flags: --log-level INFO (global file), --num-draft-tokens 4 (project file)
 
 Sources are named `global file`, `project file`, `/mlx-start`, `pi flag --mlx-port` and `env PI_MLX_MODELS_PORT`. A value that comes from a profile is labelled `profile NAME`. A skipped flag is marked `skipped`.
 
-A launch that uses a profile adds a `profile:` line before the flags, naming the profile and where it was chosen. A launch that has request-only sampling values (`repetitionPenalty`, `stop`, `seed`) adds a `request:` line after the flags, because those values never reach the server's command line:
+A launch that uses a profile adds a `profile:` line before the flags, naming the profile and where it was chosen. A launch that has request-only sampling values (`repetitionPenalty`, `presencePenalty`, `frequencyPenalty`, `repetitionContextSize`, `xtcProbability`, `xtcThreshold`, `stop`, `seed`) adds a `request:` line after the flags, because those values never reach the server's command line:
 
 ```
 Starting MLX server with mlx-community/Qwen3-4B-Instruct-2507-4bit (preset: qwen3_4b)...

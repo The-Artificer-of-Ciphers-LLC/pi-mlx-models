@@ -119,7 +119,8 @@ export function parseStartArgs(raw: string, specs: readonly CliFlagSpec[], optio
     const attached = equals === -1 ? undefined : token.slice(equals + 1);
     const spec = byFlag.get(name);
     if (spec === undefined) {
-      return { ok: false, error: `unknown flag ${echo(name)} (valid flags: ${specs.map((s) => s.flag).join(", ")})` };
+      const hint = specs.length === 0 ? `${command} takes no flags` : `valid flags: ${specs.map((s) => s.flag).join(", ")}`;
+      return { ok: false, error: `unknown flag ${echo(name)} (${hint})` };
     }
     if (seen.has(name)) return { ok: false, error: `${name} was given twice` };
     seen.add(name);

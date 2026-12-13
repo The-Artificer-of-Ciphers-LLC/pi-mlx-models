@@ -59,7 +59,7 @@ test("bindProbe reports a free address as false and leaves the port free", async
 
 test("probeAddress maps wildcard hosts and the empty string to loopback and leaves other hosts alone", () => {
   assert.equal(probeAddress("0.0.0.0"), "127.0.0.1");
-  assert.equal(probeAddress("::"), "127.0.0.1");
+  assert.equal(probeAddress("::"), "::1");
   assert.equal(probeAddress(""), "127.0.0.1");
   assert.equal(probeAddress("127.0.0.1"), "127.0.0.1");
   assert.equal(probeAddress("localhost"), "localhost");
@@ -108,4 +108,24 @@ test("waitForPortFree resolves false after ceil(timeoutMs / pollMs) probes when 
   });
   assert.equal(free, false);
   assert.equal(probes, 11);
+});
+
+test("waitForPortFree enforces the wall-clock bound via now even when probes are slow", async () => {
+  let probes = 0;
+  let t = 0;
+  const free = await waitForPortFree({
+    host: "127.0.0.1",
+    port: 1,
+    probe: async () => {
+      probes += 1;
+      t += 600;
+      return true;
+    },
+    sleep: async () => {},
+    timeoutMs: 1000,
+    pollMs: 100,
+    now: () => t,
+  });
+  assert.equal(free, false);
+  assert.equal(probes, 2);
 });

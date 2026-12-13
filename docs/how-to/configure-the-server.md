@@ -36,7 +36,7 @@ Edit the file and run `/mlx-start` again. No reload of pi is needed.
 
 2. Run `/mlx-start` from that directory. The project value beats the global one, and the other global settings still apply.
 
-Only that directory's own file is read, not a parent's. A project file cannot turn on `trustRemoteCode`, listen on or send prompts to a non-loopback address, or choose the pip index; see [How to allow remote code or network access](allow-remote-code-or-network-access.md) and [Install mlx-lm from a different pip index](#install-mlx-lm-from-a-different-pip-index). It can pin the mlx-lm version.
+Only that directory's own file is read, not a parent's. A project file cannot turn on `trustRemoteCode`, listen on or send prompts to a non-loopback address, set `allowedOrigins`, set `autoStart`, or choose the pip index; see [How to allow remote code or network access](allow-remote-code-or-network-access.md) and [Install mlx-lm from a different pip index](#install-mlx-lm-from-a-different-pip-index). It can pin the mlx-lm version.
 
 ## Override a setting for a single launch
 
@@ -64,7 +64,7 @@ If `/mlx-start` reports an error, nothing was installed or started. The message 
 
 Common causes:
 
-- A key written in the wrong place. `baseUrl`, `defaultModel` and `models` are top-level keys; every other key goes inside `server` or `model`.
+- A key written in the wrong place. `baseUrl`, `defaultModel`, `autoStart` and `models` are top-level keys; every other key goes inside `server`, `model`, `mlxLm` or `provider`.
 - A number written as text, such as `"port": "8090"`. Files accept only exact JSON types.
 - A flag typed twice, or a flag that needs a value written without one.
 
@@ -103,7 +103,7 @@ Leave `kvBits` out to keep batching. Each option needs a minimum mlx-lm release;
 
 2. Run `/mlx-init`. It shows `Installing mlx-lm 0.32.2 (global file) from https://pypi.org/simple/ (default)` and installs exactly that version, upgrading or downgrading as needed.
 
-3. Check with `<agent dir>/pi-mlx-models/venv/bin/python -m pip show mlx-lm`.
+3. Check with `<agent dir>/pi-mlx-models/venv/bin/python3 -m pip show mlx-lm`.
 
 If you change the pin later and do not run `/mlx-init`, every `/mlx-start` warns and launches what is installed:
 

@@ -1,6 +1,6 @@
 # How to allow remote code or network access
 
-Three settings can run code from a model repository or expose your machine or conversation to a network. They are `server.trustRemoteCode`, a non-loopback `server.host` and a non-loopback `baseUrl`. This guide shows how to use them on purpose. For why they are handled this way see [About layered configuration and trust](../explanation/layered-configuration-and-trust.md).
+Four settings can run code from a model repository, expose your machine or conversation to a network, or widen browser access. They are `server.trustRemoteCode`, a non-loopback `server.host`, a non-loopback `baseUrl`, and `server.allowedOrigins`. This guide shows how to use them on purpose. For why they are handled this way see [About layered configuration and trust](../explanation/layered-configuration-and-trust.md).
 
 ## Let a model run its own Python code
 
@@ -46,11 +46,23 @@ Loopback means `127.0.0.1`, `localhost` or `::1`. Every other value, including `
 
 2. Run `/mlx-start` and confirm "Send prompts to a non-loopback address?". It shows where your conversation will be sent.
 
+## Restrict or allow browser origins (`allowedOrigins`)
+
+When `--allowed-origins` is not passed, `mlx_lm.server` defaults to `*` (allowing any browser origin). Setting `server.allowedOrigins` passes `--allowed-origins` to `mlx_lm.server`, and asks for confirmation at start because it controls which web pages can call the local server.
+
+1. Set `allowedOrigins` in the global file:
+
+   ```json
+   { "server": { "allowedOrigins": ["http://localhost:3000"] } }
+   ```
+
+2. Run `/mlx-start` and confirm the dialog.
+
 ## Do not put these in a project file
 
-A project file, `.pi/pi-mlx-models.json`, is refused if it sets any of the three. The message names each one and says to move it to the global file. This protects you from a repository you have just cloned.
+A project file, `.pi/pi-mlx-models.json`, is refused if it sets any of these four settings. The message names each one and says to move it to the global file. This protects you from a repository you have just cloned.
 
-To use one of them for a single project, keep it in the global file and let the dialog appear. Or ask for it for one launch: `--trust-remote-code` and `--host` can be typed after `/mlx-start`, and `PI_MLX_MODELS_BASE_URL` sets `baseUrl` from the environment. Each of these also asks for confirmation.
+To use one of them for a single project, keep it in the global file and let the dialog appear. Or ask for it for one launch: `--trust-remote-code`, `--host` and `--allowed-origins` can be typed after `/mlx-start`, and `PI_MLX_MODELS_BASE_URL` sets `baseUrl` from the environment. Each of these also asks for confirmation.
 
 ## Use them without a person present
 

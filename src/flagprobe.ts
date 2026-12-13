@@ -37,7 +37,7 @@ export interface ProbeCommandResult {
   truncated: boolean;
 }
 
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TIMEOUT_MS = 45_000;
 const DEFAULT_MAX_BYTES = 256 * 1024;
 const REASON_MAX = 160;
 
@@ -59,7 +59,7 @@ export function parseHelpFlags(help: string): Set<string> {
   for (const line of text.split(/\r?\n/)) {
     if (!/^ {2}-/.test(line)) continue;
     const head = line.trim().split(/ {2,}/)[0];
-    for (const match of head.matchAll(/(?<![\w-])--[a-z0-9][a-z0-9-]*/g)) flags.add(match[0]);
+    for (const match of head.matchAll(/(?<![\w-])--[A-Za-z0-9][A-Za-z0-9_-]*/g)) flags.add(match[0]);
   }
   return flags;
 }
@@ -70,8 +70,10 @@ export function parseHelpFlags(help: string): Set<string> {
  * FORCE_COLOR keep the help free of colour codes.
  */
 export function probeEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base, PYTHONSAFEPATH: "1", NO_COLOR: "1" };
+  const env: NodeJS.ProcessEnv = { ...base, PYTHONSAFEPATH: "1", PYTHONNOUSERSITE: "1", NO_COLOR: "1", COLUMNS: "200" };
   delete env.FORCE_COLOR;
+  delete env.PYTHONPATH;
+  delete env.PYTHONHOME;
   return env;
 }
 
@@ -82,11 +84,13 @@ export function probeEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  */
 export function runProbeCommand(command: string, args: readonly string[], options: ProbeCommandOptions): Promise<ProbeCommandResult> {
   return new Promise((resolve, reject) => {
-    let child;
+    const ownGroup = process.platform !== "win32";
+    let child: ReturnType<typeof spawn>;
     try {
       child = spawn(command, [...args], {
         stdio: ["ignore", "pipe", "pipe"],
         env: options.env,
+        detached: ownGroup,
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
       });
     } catch (error) {
@@ -98,26 +102,48 @@ export function runProbeCommand(command: string, args: readonly string[], option
     let truncated = false;
     let timedOut = false;
     let settled = false;
+
+    const killChild = () => {
+      try {
+        if (ownGroup && child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
+
+    const settleResolve = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout: Buffer.concat(chunks).toString("utf8"), timedOut, truncated });
+    };
+
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      killChild();
+      settleResolve(null);
     }, options.timeoutMs);
+    timer.unref?.();
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (truncated) return;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (truncated || settled) return;
       const room = options.maxBytes - collected;
       if (chunk.length > room) {
         if (room > 0) chunks.push(chunk.subarray(0, room));
         collected = options.maxBytes;
         truncated = true;
-        child.kill("SIGKILL");
+        killChild();
+        settleResolve(null);
         return;
       }
       chunks.push(chunk);
       collected += chunk.length;
     });
     // A child that fills the stderr pipe would block; read it and throw it away.
-    child.stderr.on("data", () => {});
+    child.stderr?.on("data", () => {});
     child.on("error", (error) => {
       if (settled) return;
       settled = true;
@@ -126,10 +152,7 @@ export function runProbeCommand(command: string, args: readonly string[], option
     });
     // `close`, not `exit`: exit can fire before the last stdout chunk has been read.
     child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ code, stdout: Buffer.concat(chunks).toString("utf8"), timedOut, truncated });
+      settleResolve(code);
     });
   });
 }

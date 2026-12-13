@@ -1,5 +1,6 @@
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   DEFAULT_HOST,
@@ -24,6 +25,7 @@ import {
   deriveModelInfo,
   extrasFallbackNotice,
   fallbackNotice,
+  highContextNotice,
   outputLimitNotice,
   type ModelConfigRead,
   type ModelInfo,
@@ -48,6 +50,7 @@ import {
   initFlagSpecs,
   isAutoStartRequested,
   kvNotices,
+  launchWarnings,
   pinNotice,
   pinUnreadableNotice,
   prepareSettings,
@@ -235,6 +238,15 @@ async function pickPreset(ctx: any): Promise<ModelPreset | undefined> {
   return MODEL_PRESETS[idx];
 }
 
+/** The compat flags required by mlx_lm.server on every model (D-06). */
+const MLX_LM_COMPAT = {
+  supportsDeveloperRole: false,
+  supportsReasoningEffort: false,
+  supportsStore: false,
+  supportsLongCacheRetention: false,
+  maxTokensField: "max_tokens",
+} as const;
+
 function asProviderModels(ids: string[], infoOf: (id: string) => ModelInfo) {
   return ids.map((id) => {
     const info = infoOf(id);
@@ -247,8 +259,7 @@ function asProviderModels(ids: string[], infoOf: (id: string) => ModelInfo) {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: info.contextWindow,
       maxTokens: info.maxTokens,
-      // A reasoning model gets neither the `developer` role nor `reasoning_effort` from pi: mlx-lm templates reject both (D-06).
-      ...(info.reasoning ? { compat: { supportsDeveloperRole: false, supportsReasoningEffort: false } } : {}),
+      compat: { ...MLX_LM_COMPAT },
     };
   });
 }
@@ -279,7 +290,7 @@ function withDefaults(overrides: Partial<ExtensionDeps>): ExtensionDeps {
       return check === "timed out" ? check : check === "installed";
     }),
     ...(overrides.trackBackground === undefined ? {} : { trackBackground: overrides.trackBackground }),
-    shutdownWaitMs: overrides.shutdownWaitMs ?? 5000,
+    shutdownWaitMs: overrides.shutdownWaitMs ?? 8000,
     sleep: overrides.sleep ?? unrefSleep,
   };
 }
@@ -360,6 +371,7 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
     /** The policy it runs under; an omitted policy and the default one have the same key. */
     policyKey: string;
     listeners: Set<(event: RuntimeEvent) => void>;
+    controller: AbortController;
   } | null = null;
 
   const policyKeyOf = (policy: InstallPolicy | undefined): string =>
@@ -374,7 +386,7 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
    */
   async function install(options: { upgrade: boolean; onEvent: (event: RuntimeEvent) => void; policy?: InstallPolicy }): Promise<void> {
     const wanted = policyKeyOf(options.policy);
-    while (installing && ((options.upgrade && !installing.upgrade) || installing.policyKey !== wanted)) {
+    while (installing && (installing.controller.signal.aborted || (options.upgrade && !installing.upgrade) || installing.policyKey !== wanted)) {
       await installing.promise.catch(() => {});
     }
     if (installing) {
@@ -382,16 +394,19 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
       return installing.promise;
     }
     const listeners = new Set([options.onEvent]);
+    const controller = new AbortController();
+    const installOpts = {
+      ...(options.upgrade ? { upgrade: true } : {}),
+      ...(options.policy ? { policy: options.policy } : {}),
+      signal: controller.signal,
+      onEvent: (event: RuntimeEvent) => listeners.forEach((listener) => listener(event)),
+    } as Parameters<typeof ensureInstalled>[0];
     const promise: Promise<void> = deps
-      .ensureInstalled({
-        ...(options.upgrade ? { upgrade: true } : {}),
-        ...(options.policy ? { policy: options.policy } : {}),
-        onEvent: (event) => listeners.forEach((listener) => listener(event)),
-      })
+      .ensureInstalled(installOpts)
       .finally(() => {
         if (installing?.promise === promise) installing = null;
       });
-    installing = { promise, upgrade: options.upgrade, policyKey: wanted, listeners };
+    installing = { promise, upgrade: options.upgrade, policyKey: wanted, listeners, controller };
     return promise;
   }
 
@@ -496,7 +511,17 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
     let modelIds: string[];
     if (listAllModels) {
       const discovered = await deps.discoverModelIds(activeBaseUrl);
-      modelIds = discovered.length ? discovered : includeFallback && loaded !== null ? [loaded.id] : [];
+      if (loaded !== null) {
+        modelIds = discovered.length
+          ? discovered.includes(loaded.id)
+            ? discovered
+            : [...discovered, loaded.id]
+          : includeFallback
+            ? [loaded.id]
+            : [];
+      } else {
+        modelIds = discovered;
+      }
     } else {
       modelIds = loaded === null ? [] : [loaded.id];
     }
@@ -541,6 +566,7 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
 
   async function stopServer(ctx: any) {
     cancelStarts(); // cancels an in-flight start or init, including one still waiting on the installer
+    installing?.controller.abort();
     active = null; // the values end with the launch (D-12)
     loaded = null;
     launchRecord = null;
@@ -595,6 +621,24 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
     return true;
   }
 
+  /** Resolve local model paths (`~/...`, `./...`, `../...`, `/...`, symlinks) against home and cwd. */
+  function resolveLocalModelPath(modelId: string, options: { home: string; cwd: string }): string {
+    let candidate: string | undefined;
+    if (modelId === "~") candidate = options.home;
+    else if (modelId.startsWith("~/")) candidate = join(options.home, modelId.slice(2));
+    else if (modelId === "." || modelId === ".." || modelId.startsWith("./") || modelId.startsWith("../")) {
+      candidate = resolvePath(options.cwd, modelId);
+    } else if (modelId.startsWith("/")) {
+      candidate = modelId;
+    }
+    if (candidate === undefined) return modelId;
+    try {
+      return realpathSync(candidate);
+    } catch {
+      return candidate;
+    }
+  }
+
   async function startModelFromInput(pi: PiHost, ctx: any, input: string | undefined, prepared: Prepared, run: LaunchRun) {
     const selected = resolveModel(input, prepared.defaultModel);
     // Bad input is reported before anything runs: no provider refresh, no install, no spawn.
@@ -602,12 +646,14 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
       ctx.ui.notify(refusal(run.command, selected.error), "error");
       return;
     }
+    const cwd = workingDirectory(ctx);
+    const modelId = resolveLocalModelPath(selected.modelId, { home: deps.settings.home, cwd });
     // The model's own options (the `model` block and its `models` entries) are settled here; `~` and relative paths
     // resolve against the configured home directory and the project directory, and the chat template is read now.
     const built = buildLaunch(
       prepared,
-      { modelId: selected.modelId, ...(selected.preset ? { presetKey: selected.preset.key } : {}) },
-      { home: deps.settings.home, cwd: workingDirectory(ctx) },
+      { modelId, ...(selected.preset ? { presetKey: selected.preset.key } : {}) },
+      { home: deps.settings.home, cwd },
       run.profile === undefined ? {} : { profile: run.profile, command: SLASH_FORM[run.command], origin: run.profileOrigin ?? "typed" },
     );
     if (!built.ok) {
@@ -664,9 +710,12 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
     // The server of this start exited. That does not move the start epoch, so the awaits after the launch check it too: a
     // dead server must not be announced as ready, described or registered.
     let serverExited = false;
+    let reachedReady = false;
     const isAbandoned = () => isStale() || serverExited;
     active = null;
     loaded = null;
+    badShapeShown = false;
+    modelMismatchShown = false;
     const { modelId: model, presetKey } = launch.model;
     // The record exists from the first moment of the start; the flags line is replaced once the skipped set is known, and
     // `ready` is set where the model information is stored.
@@ -702,6 +751,18 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
     const activate = (index: number, detail?: string) => {
       step = index;
       progress.activate(index, detail);
+    };
+    const abandonCleanup = () => {
+      if (!isStale()) {
+        active = null;
+        loaded = null;
+        if (activeProgress === progress) {
+          progress.clear();
+          activeProgress = null;
+        }
+      } else {
+        progress.stop();
+      }
     };
 
     try {
@@ -766,6 +827,7 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
       const kv = kvNotices(launch, skipped);
       if (kv.warning !== undefined) ctx.ui.notify(kv.warning, "warning");
       if (kv.info !== undefined) ctx.ui.notify(kv.info, "info");
+      for (const warning of launchWarnings(launch, skipped)) ctx.ui.notify(warning, "warning");
       progress.status(`Start MLX server process (${model})`);
       activate(1, "Launching mlx_lm.server");
 
@@ -800,6 +862,7 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
             progress.status("Warm up first inference", { showElapsed: true });
             break;
           case "ready":
+            reachedReady = true;
             progress.done(4, "Model is inference-ready");
             progress.done(3, "Model loaded");
             break;
@@ -808,21 +871,40 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
             active = null; // a dead server's values must never apply to a later server on the same port (A7)
             loaded = null;
             if (recordOf(mine) !== null) launchRecord = null;
-            progress.stop();
-            ctx.ui.setStatus(PROVIDER_ID, "mlx: stopped");
+            try {
+              if (activeProgress === progress) {
+                progress.clear();
+                activeProgress = null;
+              } else {
+                progress.stop();
+              }
+              ctx.ui.setStatus(PROVIDER_ID, "mlx: stopped");
+              if (reachedReady) {
+                ctx.ui.notify(
+                  event.detail
+                    ? `MLX server exited unexpectedly: ${event.detail}`
+                    : "MLX server exited unexpectedly. Run /mlx-restart to restart it.",
+                  "error",
+                );
+                void registerProvider(pi, { includeFallback: false, abandon: isStale }).catch(() => {});
+              }
+            } catch {
+              // UI or provider cleanup must never throw from an exit event
+            }
             break;
         }
       }, toLaunchSpec(launch, skipped));
 
-      if (isStale()) return;
+      if (isAbandoned()) {
+        abandonCleanup();
+        return;
+      }
       // Remembered here and nowhere else: the server has answered a completion and the start is neither stopped, superseded
       // nor over, so a failed or abandoned start can never overwrite a good record (D-03). Every route that starts a model
       // passes through this point (D-04). Only the model id and the profile that applied are kept (D-02).
-      if (!serverExited) {
-        const remembered = writeLastLaunch(statePath(), { model, profile: launch.profile?.name ?? null });
-        if (!remembered.ok) {
-          showConfigWarnings(ctx, [`pi-mlx-models: could not remember this launch (${remembered.reason}); /mlx-last keeps using the previous one.`]);
-        }
+      const remembered = writeLastLaunch(statePath(), { model, profile: launch.profile?.name ?? null });
+      if (!remembered.ok) {
+        showConfigWarnings(ctx, [`pi-mlx-models: could not remember this launch (${remembered.reason}); /mlx-last keeps using the previous one.`]);
       }
       active = { modelId: model, request: launch.request };
       activate(5, "Refreshing provider model list");
@@ -832,19 +914,25 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
       let read: ModelConfigRead | undefined;
       if (launch.limits.contextWindow === undefined) {
         try {
-          read = await deps.readModelConfig(model, { hub: true });
+          read = await deps.readModelConfig(model, { hub: true, cwd: workingDirectory(ctx) });
         } catch {
           read = { ok: false, reason: "the model reader failed" };
         }
       }
-      if (isAbandoned()) return;
+      if (isAbandoned()) {
+        abandonCleanup();
+        return;
+      }
       // The local value, never the closure's, after an await.
       const info = deriveModelInfo({ id: model, ...(read === undefined ? {} : { config: read }), limits: launch.limits });
       loaded = { id: model, info };
       const stored = recordOf(mine);
       if (stored !== null) stored.ready = true;
       await registerProvider(pi, { includeFallback: true, ctx, abandon: isAbandoned });
-      if (isAbandoned()) return;
+      if (isAbandoned()) {
+        abandonCleanup();
+        return;
+      }
       // A window that could not be read is registered as the fallback and said so once per model and reason (D-03). The
       // once-per-text set means "once per model id and reason" for the life of this extension instance.
       if (info.fallbackReason !== undefined) showConfigWarnings(ctx, [fallbackNotice(model, info.fallbackReason)]);
@@ -855,22 +943,40 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
         const notice = outputLimitNotice(requestedMaxTokens, info);
         if (notice !== undefined) ctx.ui.notify(notice, "warning");
       }
+      const hasMemoryLimit =
+        launch.limits.contextWindow !== undefined ||
+        launch.flags.some(
+          (flag) => (flag.path === "server.promptCacheBytes" || flag.path === "server.kvBits") && !skipped.has(flag.flag),
+        );
+      const highContext = highContextNotice(info, hasMemoryLimit);
+      if (highContext !== undefined) ctx.ui.notify(highContext, "info");
       // What pi was told, and where each value came from, ahead of the ready message.
       ctx.ui.notify(describeModel(info), "info");
       progress.done(5, "Provider ready");
 
       progress.clear();
+      if (activeProgress === progress) activeProgress = null;
       ctx.ui.setStatus(PROVIDER_ID, `mlx: running (${model})`);
       // Auto-start never moves the model the user has selected: its ready message is the hint to pick it (A5).
       const outcome = run.select === false ? "skipped" : await selectStartedModel(pi, ctx, model, picksAtStart);
       // A stop, a newer start or a server exit during the switch: no ready message.
-      if (isAbandoned()) return;
+      if (isAbandoned()) {
+        abandonCleanup();
+        return;
+      }
       if (outcome === "refused") ctx.ui.notify(selectRefusedNotice(model), "warning");
       ctx.ui.notify(outcome === "selected" ? readySelectedNotice(model) : READY_HINT, "info");
     } catch (e) {
       // /mlx-stop or a newer /mlx-start took over; their UI state wins.
       if (isStale()) return;
+      active = null;
+      loaded = null;
       if (recordOf(mine) !== null) launchRecord = null;
+      if (server.running) {
+        await server.stop().catch(() => {});
+      }
+      await registerProvider(pi, { includeFallback: false, abandon: isStale }).catch(() => {});
+      if (isStale()) return;
       progress.stop();
       // stop() only halts the animation; replace the last frame it drew so it cannot linger.
       ctx.ui.setStatus(PROVIDER_ID, "mlx: failed");
@@ -942,13 +1048,6 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
     // Registered before the first await. String flags with no default: pi writes a default into its flag values
     // at registration, which would make the flag outrank the environment and the files (D-09).
     for (const flag of PI_FLAGS) pi.registerFlag(flag.name, { description: flag.description, type: "string" });
-
-    const ambient = ambientSettings();
-    activeBaseUrl = ambient.baseUrl;
-    // No project directory exists yet, so the load-time list follows the global file and the environment only; every start
-    // then uses the value of its own configuration, project file included.
-    listAllModels = ambient.listAllModels;
-    await registerProvider(pi, { includeFallback: false });
 
     pi.registerCommand("mlx-init", {
       description: "Initialize local MLX runtime (python venv + mlx-lm)",
@@ -1042,6 +1141,10 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
         const flagModel = typeof modelFlag === "string" ? modelFlag.trim() : "";
         const modelInput = typedModel || flagModel;
         if (!modelInput) {
+          if (ctx.hasUI !== true && prepared.defaultModel) {
+            await startModelFromInput(pi, ctx, prepared.defaultModel, prepared, run);
+            return;
+          }
           const preset = await pickPreset(ctx);
           if (!preset) {
             ctx.ui.notify("Preset selection cancelled.", "info");
@@ -1197,7 +1300,11 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
         // A launch that replaced this one during the probe (/mlx-restart, /mlx-last) listens somewhere else, possibly: look again
         // at the current one, up to three more times so a second replacement during a look is followed too. A record that was
         // only cleared (/mlx-stop, an exit) is reported as before.
-        for (let looks = 0; looks < 3 && snapshot !== null && recordOf(snapshot.epoch) === null && launchRecord !== null; looks += 1) {
+        for (
+          let looks = 0;
+          looks < 3 && launchRecord !== null && (snapshot === null || recordOf(snapshot.epoch) === null);
+          looks += 1
+        ) {
           snapshot = launchRecord;
           ({ address, baseUrl } = snapshot);
           probe = await deps.probeHealth(address, baseUrl);
@@ -1205,8 +1312,11 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
         // Health is observed, never stored. A record that was cleared or replaced during the probe no longer describes it.
         const record = snapshot !== null && recordOf(snapshot.epoch) !== null ? snapshot : null;
         const session: SessionState = record === null ? "none" : record.ready ? "ready" : "starting";
+        const healthReason =
+          probe.health?.status === 503 ? "generation worker died (/health returned 503); run /mlx-restart" : undefined;
         const view: StatusView = {
           health: classifyHealth(session, probe),
+          ...(healthReason === undefined ? {} : { healthReason }),
           address,
           session,
           ...(record === null
@@ -1243,7 +1353,7 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
           ui: ctx.ui,
           hasUI: ctx.hasUI === true,
           path: deps.settings.globalConfigPath,
-          serverRunning: launchRecord !== null,
+          serverRunning: () => launchRecord !== null,
         });
       },
     });
@@ -1259,14 +1369,21 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
 
     pi.on("session_shutdown", async () => {
       cancelStarts(); // a start still waiting on the installer must not launch a server after shutdown
+      installing?.controller.abort();
       active = null; // the values end with the launch, before any await (D-12)
       loaded = null;
       launchRecord = null;
       activeProgress?.stop();
       // Wait for the child to exit so a quitting pi does not leave it holding the port, but never
       // let a stop that hangs (or rejects) hold up the exit or the provider clean-up below.
-      await Promise.race([server.stop().catch(() => {}), deps.sleep(deps.shutdownWaitMs)]);
-      await registerProvider(pi, { includeFallback: false });
+      await Promise.race([server.stop({ killWaitMs: 2500 }).catch(() => {}), deps.sleep(deps.shutdownWaitMs)]);
+      pi.registerProvider(PROVIDER_ID, {
+        name: "PI MLX Models",
+        baseUrl: activeBaseUrl,
+        apiKey: "DUMMY",
+        api: "openai-completions",
+        models: [],
+      });
     });
 
     // Fires for every session start, whatever the reason: the shutdown before a new, resumed, forked or reloaded session stopped
@@ -1312,6 +1429,17 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
         return undefined;
       }
     });
+
+    const ambient = ambientSettings();
+    activeBaseUrl = ambient.baseUrl;
+    // No project directory exists yet, so the load-time list follows the global file and the environment only; every start
+    // then uses the value of its own configuration, project file included.
+    listAllModels = ambient.listAllModels;
+    try {
+      await registerProvider(pi, { includeFallback: false });
+    } catch {
+      // Initial provider discovery must never prevent the extension from loading.
+    }
   };
 }
 
@@ -1319,4 +1447,4 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
 type AssertExtends<T extends U, U> = T;
 export type RealApiIsPiHost = AssertExtends<ExtensionAPI, PiHost>;
 
-export default createExtension();
+export default (pi: ExtensionAPI) => createExtension()(pi);

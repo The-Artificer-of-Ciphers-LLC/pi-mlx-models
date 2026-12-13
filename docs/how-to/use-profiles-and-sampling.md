@@ -99,15 +99,10 @@ The setting is passed to the server as `--chat-template-args` and is sent with e
 
 ## Check what the server receives
 
-1. Set the log level to `DEBUG` in the global file:
+The extension runs `mlx_lm.server` in the background and keeps only a short diagnostic tail of its output in memory (shown on failure), not a live log file.
 
-   ```json
-   { "server": { "logLevel": "DEBUG" } }
-   ```
-
-2. Start the model with the profile, for example `/mlx-start qwen3_4b --profile quick`.
-3. Send a message in pi.
-4. Read the server's log output. The request body shows the values of the profile, for example `"temperature": 0.3` and `"chat_template_kwargs": {"enable_thinking": false}`.
+- **To verify which settings pi applies:** run `/mlx-start` (or `/mlx-status`) and read the `flags:` and `request:` lines. `flags:` lists the launch flags passed to `mlx_lm.server`, and `request:` lists the request-only sampling fields added to every request pi sends.
+- **To inspect full `DEBUG` logs and raw request bodies:** start `mlx_lm.server` directly in a terminal with `--log-level DEBUG` and point `PI_MLX_MODELS_BASE_URL` (or `baseUrl`) at it, or send a test request to that server's `/v1/chat/completions` endpoint.
 
 ## Keep a profile in the project file
 

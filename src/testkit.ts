@@ -19,7 +19,7 @@ import type { ModelConfigRead } from "./modelinfo.js";
  */
 export const STUB_SERVER_PATH = fileURLToPath(new URL("../test/fixtures/stub-mlx-server.mjs", import.meta.url));
 
-export type StubMode = "ok" | "flood" | "exit-early" | "bind-hang" | "warmup-400" | "hang" | "ignore-term";
+export type StubMode = "ok" | "flood" | "exit-early" | "bind-hang" | "warmup-400" | "hang" | "ignore-term" | "zombie";
 
 /** Local address shape; deliberately not imported from server.ts. */
 export interface StubAddress {

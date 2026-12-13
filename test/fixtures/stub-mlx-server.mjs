@@ -64,6 +64,10 @@ function record(url, text) {
 }
 
 function okHandler(req, res) {
+  if (req.method === "GET" && req.url === "/health") {
+    json(res, 200, { status: "ok" });
+    return;
+  }
   if (req.method === "GET" && req.url === "/v1/models") {
     json(res, 200, { object: "list", data: [{ id: model, object: "model" }] });
     return;
@@ -183,6 +187,55 @@ const modes = {
   "ignore-term"() {
     process.on("SIGTERM", () => {});
     listen(okHandler);
+  },
+
+  // /v1/models answers 200, but /health returns 503 (dead generation worker).
+  zombie() {
+    listen((req, res) => {
+      if (req.method === "GET" && req.url === "/health") {
+        json(res, 503, { status: "unhealthy" });
+        return;
+      }
+      okHandler(req, res);
+    });
+  },
+
+  // Emits download-like and bind-failure-like stderr lines after answering warm-up.
+  "post-ready-stderr"() {
+    listen((req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        drain(req).then((text) => {
+          record(req.url, text);
+          json(res, 200, {
+            object: "chat.completion",
+            model,
+            choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          });
+          setTimeout(() => {
+            process.stderr.write("Fetching 1 files: 50% 1/2\n");
+            process.stderr.write("OSError: [Errno 48] Address already in use\n");
+          }, 20);
+        });
+        return;
+      }
+      okHandler(req, res);
+    });
+  },
+
+  // Returns HTTP 503 for the first warm-up attempts, then 200.
+  "warmup-503-then-ok"() {
+    let remaining = Number(process.env.STUB_503_COUNT ?? 2);
+    listen((req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions" && remaining > 0) {
+        remaining -= 1;
+        drain(req).then((text) => {
+          record(req.url, text);
+          json(res, 503, { error: "model still warming up" });
+        });
+        return;
+      }
+      okHandler(req, res);
+    });
   },
 };
 

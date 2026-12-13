@@ -27,7 +27,7 @@ export function connectProbe(host: string, port: number, timeoutMs = 500): Promi
     };
     socket.setTimeout(timeoutMs, () => done(false));
     socket.once("connect", () => done(true));
-    socket.once("error", () => done(false));
+    socket.on("error", () => done(false));
   });
 }
 
@@ -42,14 +42,22 @@ export function bindProbe(host: string, port: number): Promise<boolean> {
 
 /** The address a probe actually uses: wildcard hosts and the empty string map to loopback, everything else is unchanged. */
 export function probeAddress(host: string): string {
-  return host === "" || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  if (host === "" || host === "0.0.0.0") return "127.0.0.1";
+  if (host === "::") return "::1";
+  return host;
+}
+
+async function probeSingleTarget(target: string, port: number): Promise<boolean> {
+  if (await connectProbe(target, port)) return true;
+  return bindProbe(target, port);
 }
 
 /** True when the target address is occupied, by either probe. Never binds a wildcard address (T-01-11). */
 export async function probePort(host: string, port: number): Promise<boolean> {
-  const target = probeAddress(host);
-  if (await connectProbe(target, port)) return true;
-  return bindProbe(target, port);
+  if (host === "localhost" || host === "::") {
+    return (await probeSingleTarget("::1", port)) || (await probeSingleTarget("127.0.0.1", port));
+  }
+  return probeSingleTarget(probeAddress(host), port);
 }
 
 export interface WaitForPortFreeOptions {
@@ -60,18 +68,22 @@ export interface WaitForPortFreeOptions {
   sleep: (ms: number) => Promise<void>;
   timeoutMs: number;
   pollMs: number;
+  now?: () => number;
 }
 
 /**
- * Poll `probe` until the port is free. Bounded by an attempt count of
- * max(1, ceil(timeoutMs / pollMs)) rather than the wall clock, so a fake `sleep`
- * makes it deterministic. Resolves true when free, false when still occupied.
+ * Poll `probe` until the port is free. Bounded by both an attempt count of
+ * max(1, ceil(timeoutMs / pollMs)) and wall-clock elapsed time (`now`).
+ * Resolves true when free, false when still occupied.
  */
-export async function waitForPortFree({ host, port, probe, sleep, timeoutMs, pollMs }: WaitForPortFreeOptions): Promise<boolean> {
+export async function waitForPortFree({ host, port, probe, sleep, timeoutMs, pollMs, now }: WaitForPortFreeOptions): Promise<boolean> {
+  const clock = now ?? Date.now;
+  const startedAt = clock();
   const interval = Math.max(1, pollMs);
   const attempts = Math.max(1, Math.ceil(timeoutMs / interval));
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     if (!(await probe(host, port))) return true;
+    if (clock() - startedAt >= timeoutMs) return false;
     if (attempt < attempts) await sleep(pollMs);
   }
   return false;
