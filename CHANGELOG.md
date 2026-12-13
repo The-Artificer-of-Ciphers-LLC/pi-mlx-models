@@ -4,6 +4,8 @@ All notable changes to `@taoc/pi-mlx-models` are listed here. Releases before 0.
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-13
+
 ### Added
 
 - **`/health` zombie-worker probing in `/mlx-status`.** Probes `mlx_lm.server`'s `/health` endpoint alongside `/v1/models` so a dead generation thread (HTTP 503 while `/v1/models` still returns 200) is detected and reported as `down` with `/mlx-restart` guidance.
