@@ -76,22 +76,53 @@ Common causes:
    {
      "server": {
        "decodeConcurrency": 4,
+       "prefillStepSize": 512,
        "promptCacheBytes": 8589934592,
        "kvBits": 4
      }
    }
    ```
 
-2. Run `/mlx-start`. The flags line lists the three options with their source, and because `kvBits` turns batching off, a warning follows:
+2. Run `/mlx-start`. The flags line lists the four options with their source, and because `kvBits` turns batching off, a warning follows:
 
    ```
-   flags: --decode-concurrency 4 (global file), --prompt-cache-bytes 8589934592 (global file), --kv-bits 4 (global file)
+   flags: --decode-concurrency 4 (global file), --prefill-step-size 512 (global file), --prompt-cache-bytes 8589934592 (global file), --kv-bits 4 (global file)
    KV quantization (--kv-bits 4, global file): Disables batching, so requests are served one at a time. --decode-concurrency 4 has no effect while --kv-bits is set.
    ```
 
 3. To check what the server received, run `ps -ww -o args= -p $(pgrep -f mlx_lm.server)` and look for `--kv-bits=4`.
 
 Leave `kvBits` out to keep batching. Each option needs a minimum mlx-lm release; an older install skips it with a warning. The releases, the defaults and the limits MLX enforces are in the [configuration reference](../reference/configuration.md#performance-and-kv-cache-options).
+
+## Use the experimental v2 server
+
+1. Set `server.engine` to `"v2"` in the global file (`~/.pi/agent/pi-mlx-models/config.json`):
+
+   ```json
+   { "server": { "engine": "v2" } }
+   ```
+
+   For one launch, pass `--engine v2` after `/mlx-start`, or start pi with `--mlx-engine v2`, or export `PI_MLX_MODELS_ENGINE=v2`.
+
+2. Run `/mlx-init` so the virtual environment installs the `mlx-lm[server]` extra required by `mlx_lm.server_v2`.
+
+3. Run `/mlx-start`.
+
+To switch back to `v1`, set `"engine": "v1"` (or remove the key) and run `/mlx-start`. For flag differences and `/health` behavior see [Server engine (v1 and v2)](../reference/configuration.md#server-engine-v1-and-v2); for the design tradeoffs see [About how a launch is built](../explanation/how-a-launch-is-built.md#server-engines-v1-and-v2).
+
+## Enable Int8 quantized matmul on MLX 0.33+
+
+1. Set `server.int8Qmm` to `true` in the global file:
+
+   ```json
+   { "server": { "int8Qmm": true } }
+   ```
+
+   For one launch, pass `--int8-qmm` after `/mlx-start`, or export `PI_MLX_MODELS_INT8_QMM=true` before starting pi.
+
+2. Run `/mlx-start`. The start message includes `env: MLX_ENABLE_INT8_QMM=1`.
+
+For details and version requirements see [Performance and KV cache options](../reference/configuration.md#performance-and-kv-cache-options).
 
 ## Pin or float the mlx-lm version
 

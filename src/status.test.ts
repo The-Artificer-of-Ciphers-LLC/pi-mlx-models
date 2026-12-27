@@ -2,7 +2,7 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer, type Socket } from "node:net";
-import { classifyHealth, createHealthProbe, formatStatus, probeHealthEndpoint, type HealthProbe, type StatusView } from "./status.js";
+import { classifyHealth, createHealthProbe, formatStatus, healthFailureReason, probeHealthEndpoint, type HealthProbe, type StatusView } from "./status.js";
 import { freePort } from "./testkit.js";
 
 /**
@@ -342,7 +342,12 @@ test("probeHealthEndpoint: handles 200, 503, 404 and network errors against a re
 
   assert.deepEqual(await probeHealthEndpoint({ baseUrl, timeoutMs: 1000 }), { answers: true, ok: true, status: 200 });
   status = 503;
-  assert.deepEqual(await probeHealthEndpoint({ baseUrl, timeoutMs: 1000 }), { answers: true, ok: false, status: 503 });
+  assert.deepEqual(await probeHealthEndpoint({ baseUrl, timeoutMs: 1000 }), {
+    answers: true,
+    ok: false,
+    status: 503,
+    detail: "error",
+  });
   status = 404;
   assert.deepEqual(await probeHealthEndpoint({ baseUrl, timeoutMs: 1000 }), { answers: false, ok: false, status: 404 });
 
@@ -351,4 +356,79 @@ test("probeHealthEndpoint: handles 200, 503, 404 and network errors against a re
     answers: false,
     ok: false,
   });
+});
+
+test("probeHealthEndpoint extracts short status detail on 503 and ignores invalid JSON", { timeout: 20_000 }, async (t) => {
+  let body = JSON.stringify({ status: "stalled" });
+  const server = createHttpServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+
+  assert.deepEqual(await probeHealthEndpoint({ baseUrl, timeoutMs: 1000 }), {
+    answers: true,
+    ok: false,
+    status: 503,
+    detail: "stalled",
+  });
+
+  body = "not json {{{";
+  assert.deepEqual(await probeHealthEndpoint({ baseUrl, timeoutMs: 1000 }), {
+    answers: true,
+    ok: false,
+    status: 503,
+  });
+
+  body = JSON.stringify({ status: "" });
+  assert.deepEqual(await probeHealthEndpoint({ baseUrl, timeoutMs: 1000 }), {
+    answers: true,
+    ok: false,
+    status: 503,
+  });
+});
+
+test("createHealthProbe preserves health.detail on 503", async () => {
+  const probe = await createHealthProbe({
+    connect: async () => true,
+    health: async () => ({ answers: true, ok: false, status: 503, detail: "stalled" }),
+    models: async () => ({ answers: true, ids: ["m"] }),
+  })({ host: "127.0.0.1", port: 8080 }, "http://127.0.0.1:8080/v1");
+  assert.deepEqual(probe, {
+    accepts: true,
+    health: { answers: true, ok: false, status: 503, detail: "stalled" },
+    models: { answers: false },
+  });
+});
+
+test("healthFailureReason distinguishes stalled from dead worker and returns undefined when healthy", () => {
+  assert.equal(healthFailureReason(undefined), undefined);
+  assert.equal(healthFailureReason({ answers: false, ok: false }), undefined);
+  assert.equal(healthFailureReason({ answers: true, ok: true, status: 200 }), undefined);
+  assert.equal(
+    healthFailureReason({ answers: true, ok: false, status: 503, detail: "stalled" }),
+    "engine stalled (/health returned 503); run /mlx-restart",
+  );
+  assert.equal(
+    healthFailureReason({ answers: true, ok: false, status: 503, detail: "unavailable" }),
+    "generation worker died (/health returned 503); run /mlx-restart",
+  );
+  assert.equal(
+    healthFailureReason({ answers: true, ok: false, status: 503 }),
+    "generation worker died (/health returned 503); run /mlx-restart",
+  );
 });

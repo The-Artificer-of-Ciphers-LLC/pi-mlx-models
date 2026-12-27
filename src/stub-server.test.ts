@@ -279,3 +279,31 @@ test("stub post-ready-stderr mode serves 200 and emits stderr after completion",
   await new Promise((r) => setTimeout(r, 100));
   assert.match(stderr, /Address already in use/);
 });
+
+test("stub stalled mode answers /v1/models 200, /health 503 stalled, and /v1/chat/completions 503", { timeout: 20_000 }, async (t) => {
+  const port = await freePort();
+  startStub(t, { mode: "stalled", port });
+  const base = `http://127.0.0.1:${port}`;
+  await waitForHttp(`${base}/v1/models`);
+
+  const health = await fetch(`${base}/health`);
+  assert.equal(health.status, 503);
+  assert.deepEqual(await health.json(), { status: "stalled" });
+
+  const chat = await fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "stub/model", messages: [] }),
+  });
+  assert.equal(chat.status, 503);
+  assert.deepEqual(await chat.json(), { error: "engine stalled" });
+});
+
+test("stub with STUB_ENV_FILE records MLX_ENABLE_INT8_QMM", { timeout: 20_000 }, async (t) => {
+  const port = await freePort();
+  const dir = mkdtempSync(join(tmpdir(), "pi-mlx-stub-env-"));
+  const file = join(dir, "env.json");
+  startStub(t, { mode: "ok", port, env: { STUB_ENV_FILE: file, MLX_ENABLE_INT8_QMM: "1" } });
+  await waitForHttp(`http://127.0.0.1:${port}/v1/models`);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { MLX_ENABLE_INT8_QMM: "1" });
+});

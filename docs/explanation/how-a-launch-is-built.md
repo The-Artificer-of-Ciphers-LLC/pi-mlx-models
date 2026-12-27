@@ -39,3 +39,11 @@ The consequence is easy to see with a mistake. Suppose the file holds an entry u
 The alternative would be to match loosely, so that `qwen3_4` reached `qwen3_4b`. That would turn the typo into a working file, but it would do so by deciding on your behalf which model a setting is for. Settings like an adapter or a draft model fit one model's architecture, and applying them to a neighbour with a similar name would produce a server that fails or answers wrongly with nothing in the file to explain why. An exact rule keeps the cost of a typo small and local: the setting does nothing, and checking the start message, which lists each flag with the source it came from, shows at once that it did not apply.
 
 The same reasoning is why a number is not a key. A number given to `/mlx-start` is read as a preset number before any entry is looked up, so an entry filed under `2` cannot be reached by starting a model.
+
+## Server engines: v1 and v2
+
+The extension keeps `v1` (`mlx_lm.server`) as the default engine while exposing `v2` (`mlx_lm.server_v2`) behind an explicit `server.engine` seam. Keeping `v1` as the default avoids breaking existing setups: `v1` requires only the base `mlx-lm` package and supports KV cache quantization (`--kv-bits`, `--kv-group-size`, `--quantized-kv-start`), speculative decoding (`--draft-model`, `--num-draft-tokens`), `--prompt-concurrency`, and `--use-default-chat-template`.
+
+`v2` (`mlx_lm.server_v2`) trades those `v1`-only flags for a newer server loop with continuous batching defaults, `--cache-limit` memory capping, and explicit `/health` stall detection (`stalled` vs `unavailable`). It also requires the `mlx-lm[server]` extra.
+
+Adapter handling differs between the two engines for the same reason. `v1` accepts `adapters` in each request body, so the extension forwards the resolved `adapterPath` on both warm-up and chat requests. `v2` binds its adapter at process launch via `--adapter-path` and does not accept per-request `adapters` overrides, so the extension skips per-request adapter forwarding when `server.engine` is `v2`.

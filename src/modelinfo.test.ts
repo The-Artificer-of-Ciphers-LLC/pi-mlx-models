@@ -85,6 +85,14 @@ test("contextWindowOf checks text_config, llm_config, language_config, then top-
   assert.equal(contextWindowOf({ text_config: { max_position_embeddings: 8192 }, llm_config: { max_position_embeddings: 4096 } }), 8192);
 });
 
+test("contextWindowOf supports seq_length, max_sequence_length, max_seq_length, and seq_len at top-level and inside text_config", () => {
+  for (const key of ["seq_length", "max_sequence_length", "max_seq_length", "seq_len"] as const) {
+    assert.equal(contextWindowOf({ [key]: 16384 }), 16384, `top-level ${key}`);
+    assert.equal(contextWindowOf({ text_config: { [key]: 32768 } }), 32768, `text_config.${key}`);
+    assert.equal(contextWindowOf({ [key]: 4096, text_config: { [key]: 8192 } }), 8192, `text_config.${key} wins over top-level`);
+  }
+});
+
 test("an invalid nested value falls through to a valid top-level one, and two invalid values give nothing", () => {
   assert.equal(contextWindowOf({ max_position_embeddings: 4096, text_config: { max_position_embeddings: 0 } }), 4096);
   assert.equal(contextWindowOf({ max_position_embeddings: 0, text_config: { max_position_embeddings: -1 } }), undefined);

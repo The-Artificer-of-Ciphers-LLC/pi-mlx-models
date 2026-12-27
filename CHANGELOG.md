@@ -4,6 +4,16 @@ All notable changes to `@taoc/pi-mlx-models` are listed here. Releases before 0.
 
 ## Unreleased
 
+### Added
+
+- **Opt-in `mlx_lm.server_v2` engine (`server.engine`).** Added `server.engine` (`"v1"` or `"v2"`, default `"v1"`), `--engine` on `/mlx-start`, `--mlx-engine` pi flag, and `PI_MLX_MODELS_ENGINE` environment variable. Selecting `"v2"` installs `mlx-lm[server]` on `/mlx-init`, launches `mlx_lm.server_v2`, warns when unsupported `v1`-only flags are set, and distinguishes `/health` `stalled` from `unavailable` in `/mlx-status`.
+- **MLX 0.33+ server and model tuning.** Added `server.cacheLimit` (`--cache-limit`, `v2` only), `server.int8Qmm` (`--int8-qmm`, `PI_MLX_MODELS_INT8_QMM`, sets `MLX_ENABLE_INT8_QMM=1`), and `model.toolParser` (`--tool-parser`).
+
+### Changed
+
+- **Quantized KV prefill warning.** Launching with `server.kvBits` when `server.prefillStepSize` is unset or above `512` now warns about unfused prefill score matrix memory allocation and advises setting `server.prefillStepSize` to `512` or lower.
+- **Context window key discovery.** Expanded `config.json` context-length lookup to check `max_position_embeddings`, `n_positions`, `max_seq_len`, `seq_length`, `max_sequence_length`, `max_seq_length`, and `seq_len` across `text_config`, `llm_config`, `language_config`, and top-level config.
+
 ## 0.5.0 - 2026-12-13
 
 ### Added

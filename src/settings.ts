@@ -2,6 +2,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from "node:path";
 import { DEFAULT_HOST, DEFAULT_MODEL_ID, DEFAULT_PIP_INDEX, DEFAULT_PORT, baseUrlWarning, deriveBaseUrl, envText, isLoopbackHost } from "./config.js";
 import { cleanLabel, clipDiagnostic, redactCredentials } from "./diagnostic.js";
+import { DEFAULT_SERVER_ENGINE, SERVER_ENGINES, engineOf, type ServerEngineId } from "./engine.js";
 import type { InputKind, LaunchLimits } from "./modelinfo.js";
 import type { RequestOverrides, SamplingValues } from "./request.js";
 import type { LaunchSpec, ServerAddress } from "./server.js";
@@ -174,6 +175,18 @@ const LOG_LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"];
 
 function checkLogLevel(value: unknown): CheckResult {
   return typeof value === "string" && LOG_LEVELS.includes(value) ? ok(value) : bad;
+}
+
+function checkEngine(value: unknown): CheckResult {
+  return typeof value === "string" && (SERVER_ENGINES as readonly string[]).includes(value) ? ok(value) : bad;
+}
+
+const TOOL_PARSER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+function checkToolParser(value: unknown): CheckResult {
+  if (typeof value !== "string") return bad;
+  const trimmed = value.trim();
+  return trimmed.length >= 1 && trimmed.length <= 128 && TOOL_PARSER_PATTERN.test(trimmed) ? ok(trimmed) : bad;
 }
 
 function checkBaseUrl(value: unknown): CheckResult {
@@ -578,6 +591,19 @@ export const SETTINGS: readonly SettingDef[] = [
     emit: valued("--log-level"),
   },
   {
+    path: "server.engine",
+    kind: "enum",
+    expected: `one of ${SERVER_ENGINES.join(", ")}`,
+    check: checkEngine,
+    problem: PHRASES.oneOf(SERVER_ENGINES),
+    parseText: (raw) => checkEngine(raw.trim()),
+    env: "PI_MLX_MODELS_ENGINE",
+    cli: "--engine",
+    piFlag: "mlx-engine",
+    default: DEFAULT_SERVER_ENGINE,
+    emit: () => [],
+  },
+  {
     // Runs Python code from the model repository, so no environment variable or pi flag can set it and a
     // project file may never turn it on (D-08, D-16).
     path: "server.trustRemoteCode",
@@ -628,6 +654,26 @@ export const SETTINGS: readonly SettingDef[] = [
     min: 0,
     expected: "an integer of at least 0 (quantization starts after this many tokens)",
   }),
+  integerFlagRow("cacheLimit", "--cache-limit", {
+    expected: "an integer number of bytes, at least 1 (for example 1073741824 for 1 GiB)",
+    problem: (shown) => `${shown} is not an integer number of bytes of at least 1, for example 1073741824 for 1 GiB`,
+  }),
+  {
+    path: "server.int8Qmm",
+    kind: "bool",
+    expected: "true or false",
+    check: checkBoolean,
+    problem: PHRASES.boolean,
+    parseText: (raw) => {
+      const text = raw.trim();
+      return text === "true" ? ok(true) : text === "false" ? ok(false) : bad;
+    },
+    env: "PI_MLX_MODELS_INT8_QMM",
+    cli: "--int8-qmm",
+    bare: true,
+    default: false,
+    emit: () => [],
+  },
   {
     path: "model.adapterPath",
     kind: "path",
@@ -691,6 +737,18 @@ export const SETTINGS: readonly SettingDef[] = [
     mlxFlag: "--use-default-chat-template",
     emit: (value) => (value === true ? ["--use-default-chat-template"] : []),
     default: false,
+  },
+  {
+    path: "model.toolParser",
+    kind: "string",
+    perModel: true,
+    expected: "a tool parser module name (letters, digits, ., _, -)",
+    check: checkToolParser,
+    problem: (shown) => `${shown} must be a tool parser module name (letters, digits, ., _, -)`,
+    parseText: (raw) => checkToolParser(raw),
+    cli: "--tool-parser",
+    mlxFlag: "--tool-parser",
+    emit: valued("--tool-parser"),
   },
   {
     // An object in a file; on the command line mlx-lm's own form, a JSON string (D-22).
@@ -1002,6 +1060,7 @@ export const PI_FLAGS: readonly PiFlagDef[] = [
   { name: "mlx-port", description: "Port the MLX server listens on (1 to 65535)", path: "server.port" },
   { name: "mlx-host", description: "Host or address the MLX server listens on", path: "server.host" },
   { name: "mlx-log-level", description: "MLX server log level: DEBUG, INFO, WARNING, ERROR or CRITICAL", path: "server.logLevel" },
+  { name: "mlx-engine", description: "MLX server engine: v1 (mlx_lm.server) or v2 (mlx_lm.server_v2)", path: "server.engine" },
 ];
 
 /** The flags `/mlx-start` accepts, derived from the rows that declare one; all take a value except the bare ones. */
@@ -1264,6 +1323,8 @@ export interface Prepared {
   address: ServerAddress;
   baseUrl: string;
   defaultModel: string;
+  engine: ServerEngineId;
+  int8Qmm: boolean;
   /** Every row with an mlx flag that some layer set to a value other than its default, in schema order. */
   flags: LaunchFlag[];
   /** Where each setting that some layer set came from, by dotted path. Settings left at their default are absent. */
@@ -1285,6 +1346,7 @@ export interface InstallSettings {
   pipIndex: string;
   versionSource?: string;
   pipIndexSource?: string;
+  engine?: ServerEngineId;
 }
 
 /**
@@ -1710,12 +1772,17 @@ export function prepareSettings(input: PrepareInput): PrepareResult {
     if (hit !== undefined) sources.set(row.path, { layer: hit.layer, label: displayLabel(hit.layer, row) });
   }
 
+  const engine = (value("server.engine") as ServerEngineId | undefined) ?? DEFAULT_SERVER_ENGINE;
+  const int8Qmm = value("server.int8Qmm") === true;
+
   return {
     ok: true,
     prepared: {
       address,
       baseUrl,
       defaultModel: String(value("defaultModel") ?? DEFAULT_MODEL_ID),
+      engine,
+      int8Qmm,
       flags,
       sources,
       projectViolations: projectViolationsOf(fileValues.project),
@@ -1724,6 +1791,7 @@ export function prepareSettings(input: PrepareInput): PrepareResult {
         pipIndex: String(value("mlxLm.pipIndex") ?? DEFAULT_PIP_INDEX),
         ...(sources.has("mlxLm.version") ? { versionSource: sources.get("mlxLm.version")!.label } : {}),
         ...(sources.has("mlxLm.pipIndex") ? { pipIndexSource: sources.get("mlxLm.pipIndex")!.label } : {}),
+        ...(engine !== DEFAULT_SERVER_ENGINE ? { engine } : {}),
       },
       listAllModels: value("provider.listAllModels") === true,
       modelSettings: {
@@ -1750,6 +1818,8 @@ export interface ResolvedLaunch {
   model: { modelId: string; presetKey?: string };
   address: ServerAddress;
   baseUrl: string;
+  engine: ServerEngineId;
+  int8Qmm: boolean;
   flags: LaunchFlag[];
   /** What the request hook writes into this model's requests; independent of the flags, so a skipped flag still reaches them (D-15). */
   request: RequestOverrides;
@@ -1999,7 +2069,9 @@ export function buildLaunch(
     requestNotes.push({ field: row.requestField, display, label: sourceLabel(hit, row) });
   }
   const request: RequestOverrides = { sampling: sampling as SamplingValues };
-  if (resolvedAdapterPath !== undefined) request.adapterPath = resolvedAdapterPath;
+  if (resolvedAdapterPath !== undefined && engineOf(prepared.engine).forwardsRequestAdapters) {
+    request.adapterPath = resolvedAdapterPath;
+  }
   if (isSettingObject(templateArgs) && Object.keys(templateArgs).length > 0) {
     request.chatTemplateArgs = JSON.parse(JSON.stringify(templateArgs)) as SettingObject;
   }
@@ -2033,6 +2105,8 @@ export function buildLaunch(
       model,
       address: prepared.address,
       baseUrl: prepared.baseUrl,
+      engine: prepared.engine,
+      int8Qmm: prepared.int8Qmm,
       flags: [...prepared.flags, ...modelFlags],
       request,
       requestNotes,
@@ -2047,13 +2121,25 @@ export function buildLaunch(
  * mlx-lm cannot do (`skipped`, by flag name) are left out (D-19); host and port are never skipped.
  */
 export function toLaunchSpec(launch: ResolvedLaunch, skipped?: ReadonlySet<string>): LaunchSpec {
-  const adapterPath = launch.request.adapterPath;
+  const spec = engineOf(launch.engine);
+  const adapterPath = spec.forwardsRequestAdapters ? launch.request.adapterPath : undefined;
+  const extraEnv = spec.buildExtraEnv({ int8Qmm: launch.int8Qmm });
   return {
     address: launch.address,
     baseUrl: launch.baseUrl,
     extraArgs: launch.flags.filter((flag) => !flag.core && !skipped?.has(flag.flag)).flatMap((flag) => flag.args),
     ...(adapterPath !== undefined ? { warmupAdapters: adapterPath } : {}),
+    ...(launch.engine !== DEFAULT_SERVER_ENGINE ? { engine: launch.engine } : {}),
+    ...(Object.keys(extraEnv).length > 0 ? { extraEnv } : {}),
   } as LaunchSpec;
+}
+
+/** The "engine: ..." line of the start message, or "" when engine is v1 and int8Qmm is false. */
+export function describeEngine(launch: ResolvedLaunch): string {
+  if (launch.engine === DEFAULT_SERVER_ENGINE && !launch.int8Qmm) return "";
+  const parts = [`engine: ${launch.engine}`];
+  if (launch.int8Qmm) parts.push("env: MLX_ENABLE_INT8_QMM=1");
+  return parts.join(", ");
 }
 
 /**
@@ -2122,8 +2208,13 @@ export function kvNotices(launch: ResolvedLaunch, skipped?: ReadonlySet<string>)
   if (bits !== undefined) {
     if (skipped?.has(bits.flag)) return {};
     const clause = concurrencyClause(launch, skipped);
+    const prefill = launch.flags.find((flag) => flag.path === "server.prefillStepSize" && !skipped?.has(flag.flag));
+    const prefillAdvice =
+      prefill === undefined || Number(prefill.display) > 512
+        ? " Quantized KV attention is unfused and allocates a prefill_step_size x context_length score matrix; set server.prefillStepSize to 512 or lower to avoid memory spikes."
+        : "";
     return {
-      warning: `KV quantization (${bits.flag} ${bits.display}, ${bits.label}): Disables batching, so requests are served one at a time.${clause ? ` ${clause}` : ""}`,
+      warning: `KV quantization (${bits.flag} ${bits.display}, ${bits.label}): Disables batching, so requests are served one at a time.${clause ? ` ${clause}` : ""}${prefillAdvice}`,
     };
   }
   const idle = setFlags(launch, skipped, ["server.kvGroupSize", "server.quantizedKvStart"]);
@@ -2265,11 +2356,22 @@ export function trustRisks(prepared: Prepared): TrustRisk[] {
   return risks;
 }
 
+const V1_ONLY_FLAGS: ReadonlySet<string> = new Set([
+  "--kv-bits",
+  "--kv-group-size",
+  "--quantized-kv-start",
+  "--draft-model",
+  "--num-draft-tokens",
+  "--prompt-concurrency",
+  "--use-default-chat-template",
+]);
+
 /**
  * Advisory warnings for valid but notable combinations in a resolved launch:
  * 1. `sampling.seed` disables batching in `mlx_lm.server`.
  * 2. `model.numDraftTokens` is set without `model.draftModel`.
  * 3. `model.chatTemplate` and `model.useDefaultChatTemplate: true` are both set.
+ * 4. `server.engine` is `"v2"` while a V1-only flag is set and not skipped.
  */
 export function launchWarnings(launch: ResolvedLaunch, skipped?: ReadonlySet<string>): string[] {
   const warnings: string[] = [];
@@ -2282,6 +2384,13 @@ export function launchWarnings(launch: ResolvedLaunch, skipped?: ReadonlySet<str
   }
   if (hasFlag("model.chatTemplate") && hasFlag("model.useDefaultChatTemplate")) {
     warnings.push("both model.chatTemplate and model.useDefaultChatTemplate are set; verify which template you intend to use.");
+  }
+  if (launch.engine === "v2") {
+    const unsupported = launch.flags.filter((flag) => V1_ONLY_FLAGS.has(flag.flag) && !skipped?.has(flag.flag));
+    if (unsupported.length > 0) {
+      const names = unsupported.map((flag) => flag.flag).join(", ");
+      warnings.push(`${names} ${unsupported.length === 1 ? "is" : "are"} set, but mlx_lm.server_v2 does not support ${unsupported.length === 1 ? "it" : "them"} yet.`);
+    }
   }
   return warnings;
 }

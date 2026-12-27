@@ -11,6 +11,7 @@ import {
   SETTINGS,
   buildLaunch,
   cliFlagSpecs,
+  describeEngine,
   describeFlags,
   describeProfile,
   describeRequest,
@@ -899,6 +900,7 @@ test("cliFlagSpecs lists the flags /mlx-start accepts, in schema order; only the
     { flag: "--port", path: "server.port", takesValue: true },
     { flag: "--allowed-origins", path: "server.allowedOrigins", takesValue: true },
     { flag: "--log-level", path: "server.logLevel", takesValue: true },
+    { flag: "--engine", path: "server.engine", takesValue: true },
     { flag: "--trust-remote-code", path: "server.trustRemoteCode", takesValue: false },
     { flag: "--decode-concurrency", path: "server.decodeConcurrency", takesValue: true },
     { flag: "--prompt-concurrency", path: "server.promptConcurrency", takesValue: true },
@@ -908,11 +910,14 @@ test("cliFlagSpecs lists the flags /mlx-start accepts, in schema order; only the
     { flag: "--kv-bits", path: "server.kvBits", takesValue: true },
     { flag: "--kv-group-size", path: "server.kvGroupSize", takesValue: true },
     { flag: "--quantized-kv-start", path: "server.quantizedKvStart", takesValue: true },
+    { flag: "--cache-limit", path: "server.cacheLimit", takesValue: true },
+    { flag: "--int8-qmm", path: "server.int8Qmm", takesValue: false },
     { flag: "--adapter-path", path: "model.adapterPath", takesValue: true },
     { flag: "--draft-model", path: "model.draftModel", takesValue: true },
     { flag: "--num-draft-tokens", path: "model.numDraftTokens", takesValue: true },
     { flag: "--chat-template", path: "model.chatTemplate", takesValue: true },
     { flag: "--use-default-chat-template", path: "model.useDefaultChatTemplate", takesValue: false },
+    { flag: "--tool-parser", path: "model.toolParser", takesValue: true },
     { flag: "--chat-template-args", path: "model.chatTemplateArgs", takesValue: true },
   ]);
 });
@@ -939,7 +944,7 @@ test("cliFlagSpecs is derived from the table: a row with a cli name appears and 
   assert.ok(!cliFlagSpecs().some((spec) => spec.path === "baseUrl" || spec.path === "defaultModel"));
 });
 
-test("PI_FLAGS lists the four pi flags with descriptions; three of them map to settings", () => {
+test("PI_FLAGS lists the five pi flags with descriptions; four of them map to settings", () => {
   assert.deepEqual(
     PI_FLAGS.map((flag) => [flag.name, flag.path]),
     [
@@ -947,6 +952,7 @@ test("PI_FLAGS lists the four pi flags with descriptions; three of them map to s
       ["mlx-port", "server.port"],
       ["mlx-host", "server.host"],
       ["mlx-log-level", "server.logLevel"],
+      ["mlx-engine", "server.engine"],
     ],
   );
   for (const flag of PI_FLAGS) assert.ok(flag.description.length > 10, flag.name);
@@ -1191,7 +1197,7 @@ test("server.trustRemoteCode is accepted on /mlx-start as a flag that takes no v
     specs.find((spec) => spec.flag === TRUST_FLAG),
     { flag: TRUST_FLAG, path: "server.trustRemoteCode", takesValue: false },
   );
-  for (const spec of specs) if (spec.flag !== TRUST_FLAG && spec.flag !== "--use-default-chat-template") assert.equal(spec.takesValue, true, spec.flag);
+  for (const spec of specs) if (spec.flag !== TRUST_FLAG && spec.flag !== "--use-default-chat-template" && spec.flag !== "--int8-qmm") assert.equal(spec.takesValue, true, spec.flag);
 });
 
 test("server.trustRemoteCode: the bare flag typed on /mlx-start turns it on and is labelled with the command", () => {
@@ -1616,15 +1622,16 @@ test("model options have no environment variable and no pi flag", () => {
   assert.deepEqual(extraOf({ env, piFlags: { "mlx-draft-model": "x" } }), []);
 });
 
-test("the six model rows come after the server rows, in the order of the flags", () => {
+test("the seven model rows come after the server rows, in the order of the flags", () => {
   const paths = SETTINGS.map((row) => row.path);
   assert.ok(paths.indexOf("model.adapterPath") > paths.indexOf("server.trustRemoteCode"));
-  assert.deepEqual(paths.slice(paths.indexOf("model.adapterPath"), paths.indexOf("model.adapterPath") + 6), [
+  assert.deepEqual(paths.slice(paths.indexOf("model.adapterPath"), paths.indexOf("model.adapterPath") + 7), [
     "model.adapterPath",
     "model.draftModel",
     "model.numDraftTokens",
     "model.chatTemplate",
     "model.useDefaultChatTemplate",
+    "model.toolParser",
     "model.chatTemplateArgs",
   ]);
 });
@@ -2400,7 +2407,7 @@ test("none of the five rows has an environment variable or a pi flag, and the pi
   }
   assert.deepEqual(
     PI_FLAGS.map((flag) => flag.name),
-    ["mlx-model", "mlx-port", "mlx-host", "mlx-log-level"],
+    ["mlx-model", "mlx-port", "mlx-host", "mlx-log-level", "mlx-engine"],
   );
 });
 
@@ -2442,7 +2449,9 @@ test("server.kvBits: a value typed on /mlx-start is labelled with the command", 
 
 test("kvNotices: kvBits from the global file gives mlx-lm's own batching sentence and no info note", () => {
   const notices = kvNotices(launchOf({ global: ok({ server: { kvBits: 4 } }) }));
-  assert.deepEqual(notices, { warning: `KV quantization (--kv-bits 4, global file): ${BATCHING}` });
+  assert.deepEqual(notices, {
+    warning: `KV quantization (--kv-bits 4, global file): ${BATCHING} ${PREFILL_ADVICE}`,
+  });
 });
 
 test("kvNotices: without kvBits there is neither a warning nor an info note", () => {
@@ -2496,23 +2505,29 @@ test("the three KV rows follow the performance rows in the order of the flags an
   }
 });
 
-const KV_WARNING = `KV quantization (--kv-bits 4, global file): ${BATCHING}`;
+const PREFILL_ADVICE =
+  "Quantized KV attention is unfused and allocates a prefill_step_size x context_length score matrix; set server.prefillStepSize to 512 or lower to avoid memory spikes.";
+const KV_WARNING = `KV quantization (--kv-bits 4, global file): ${BATCHING} ${PREFILL_ADVICE}`;
 
 test("kvNotices: decodeConcurrency above 1 adds a clause to the warning and nothing is dropped", () => {
   const launch = launchOf({ global: ok({ server: { decodeConcurrency: 2, kvBits: 4 } }) });
-  assert.deepEqual(kvNotices(launch), { warning: `${KV_WARNING} --decode-concurrency 2 has no effect while --kv-bits is set.` });
+  assert.deepEqual(kvNotices(launch), {
+    warning: `KV quantization (--kv-bits 4, global file): ${BATCHING} --decode-concurrency 2 has no effect while --kv-bits is set. ${PREFILL_ADVICE}`,
+  });
   assert.deepEqual(toLaunchSpec(launch).extraArgs, ["--decode-concurrency=2", "--kv-bits=4"]);
 });
 
 test("kvNotices: promptConcurrency above 1 adds the matching clause", () => {
   const launch = launchOf({ global: ok({ server: { promptConcurrency: 4, kvBits: 4 } }) });
-  assert.deepEqual(kvNotices(launch), { warning: `${KV_WARNING} --prompt-concurrency 4 has no effect while --kv-bits is set.` });
+  assert.deepEqual(kvNotices(launch), {
+    warning: `KV quantization (--kv-bits 4, global file): ${BATCHING} --prompt-concurrency 4 has no effect while --kv-bits is set. ${PREFILL_ADVICE}`,
+  });
 });
 
 test("kvNotices: both concurrency settings above 1 share one clause in row order", () => {
   const launch = launchOf({ global: ok({ server: { promptConcurrency: 4, decodeConcurrency: 2, kvBits: 4 } }) });
   assert.deepEqual(kvNotices(launch), {
-    warning: `${KV_WARNING} --decode-concurrency 2 and --prompt-concurrency 4 have no effect while --kv-bits is set.`,
+    warning: `KV quantization (--kv-bits 4, global file): ${BATCHING} --decode-concurrency 2 and --prompt-concurrency 4 have no effect while --kv-bits is set. ${PREFILL_ADVICE}`,
   });
 });
 
@@ -3300,7 +3315,7 @@ test("no sampling key can be typed on /mlx-start, set by an environment variable
   }
   assert.deepEqual(
     PI_FLAGS.map((flag) => flag.name),
-    ["mlx-model", "mlx-port", "mlx-host", "mlx-log-level"],
+    ["mlx-model", "mlx-port", "mlx-host", "mlx-log-level", "mlx-engine"],
   );
   for (const row of SETTINGS.filter((setting) => setting.path.startsWith("model.sampling."))) {
     assert.equal(row.cli, undefined, row.path);
@@ -3857,6 +3872,7 @@ const SERVER_ROWS = [
   "port",
   "allowedOrigins",
   "logLevel",
+  "engine",
   "trustRemoteCode",
   "decodeConcurrency",
   "promptConcurrency",
@@ -3866,9 +3882,11 @@ const SERVER_ROWS = [
   "kvBits",
   "kvGroupSize",
   "quantizedKvStart",
+  "cacheLimit",
+  "int8Qmm",
 ];
 
-test("the thirteen server rows pinned here are exactly the server rows of the schema", () => {
+test("the sixteen server rows pinned here are exactly the server rows of the schema", () => {
   assert.deepEqual(
     SETTINGS.filter((row) => row.path.startsWith("server.")).map((row) => row.path.slice("server.".length)),
     SERVER_ROWS,
@@ -4138,7 +4156,7 @@ test("there is no other way to pick a profile: no flag spec, no pi flag and no e
   assert.ok(!initFlagSpecs().some((spec) => /profile/i.test(spec.flag) || /profile/i.test(spec.path)));
   assert.deepEqual(
     PI_FLAGS.map((flag) => flag.name),
-    ["mlx-model", "mlx-port", "mlx-host", "mlx-log-level"],
+    ["mlx-model", "mlx-port", "mlx-host", "mlx-log-level", "mlx-engine"],
   );
   for (const row of SETTINGS) {
     assert.ok(!/profile/i.test(`${row.path} ${row.env ?? ""} ${row.piFlag ?? ""}`), row.path);
@@ -4523,4 +4541,126 @@ test("launchWarnings warns on seed, numDraftTokens without draftModel, and chatT
   assert.ok(warnings[0].includes("sampling.seed"));
   assert.ok(warnings[1].includes("numDraftTokens"));
   assert.ok(warnings[2].includes("chatTemplate"));
+});
+
+test("server.engine: validates v1/v2, supports env/cli/piFlag, and controls adapter forwarding and LaunchSpec.engine", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-mlx-engine-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const adapters = join(dir, "adapters");
+  mkdirSync(adapters);
+
+  const v1 = resolved({ global: ok({ model: { adapterPath: adapters } }) });
+  assert.equal(v1.prepared.engine, "v1");
+  assert.equal(v1.prepared.install.engine, undefined);
+  const v1Built = buildLaunch(v1.prepared, QWEN, { cwd: dir, home: dir });
+  assert.ok(v1Built.ok);
+  const v1Launch = v1Built.launch;
+  assert.equal(v1Launch.engine, "v1");
+  assert.equal(v1Launch.request.adapterPath, adapters);
+  const v1Spec = toLaunchSpec(v1Launch) as unknown as Record<string, unknown>;
+  assert.equal("engine" in v1Spec, false);
+  assert.equal(v1Spec.warmupAdapters, adapters);
+
+  const v2 = resolved({
+    global: ok({ server: { engine: "v2" }, model: { adapterPath: adapters } }),
+  });
+  assert.equal(v2.prepared.engine, "v2");
+  assert.equal(v2.prepared.install.engine, "v2");
+  const v2Built = buildLaunch(v2.prepared, QWEN, { cwd: dir, home: dir });
+  assert.ok(v2Built.ok);
+  const v2Launch = v2Built.launch;
+  assert.equal(v2Launch.engine, "v2");
+  assert.equal(v2Launch.request.adapterPath, undefined);
+  const v2Spec = toLaunchSpec(v2Launch) as unknown as Record<string, unknown>;
+  assert.equal(v2Spec.engine, "v2");
+  assert.equal("warmupAdapters" in v2Spec, false);
+  assert.ok((v2Spec.extraArgs as string[]).includes(`--adapter-path=${adapters}`));
+
+  assert.equal(resolved({ env: { PI_MLX_MODELS_ENGINE: "v2" } }).prepared.engine, "v2");
+  assert.equal(resolved({ piFlags: { "mlx-engine": "v2" } }).prepared.engine, "v2");
+  assert.equal(resolved({ args: { "server.engine": "v2" } }).prepared.engine, "v2");
+  assert.ok(refused({ global: ok({ server: { engine: "v3" } }) })[0].includes("one of v1, v2"));
+});
+
+test("server.cacheLimit: validates integer >= 1 and emits --cache-limit", () => {
+  const { prepared } = resolved({ global: ok({ server: { cacheLimit: 1073741824 } }) });
+  assert.deepEqual(toLaunchSpec(buildOk(prepared)).extraArgs, ["--cache-limit=1073741824"]);
+  assert.equal(resolved({ args: { "server.cacheLimit": "2048" } }).prepared.flags[0].args[0], "--cache-limit=2048");
+  assert.ok(refused({ global: ok({ server: { cacheLimit: 0 } }) })[0].includes("1073741824 for 1 GiB"));
+});
+
+test("server.int8Qmm: validates bool, supports env and bare --int8-qmm, and sets MLX_ENABLE_INT8_QMM=1", () => {
+  const off = resolved({});
+  assert.equal(off.prepared.int8Qmm, false);
+  assert.equal("extraEnv" in (toLaunchSpec(buildOk(off.prepared)) as unknown as Record<string, unknown>), false);
+
+  const onEnv = resolved({ env: { PI_MLX_MODELS_INT8_QMM: "true" } });
+  assert.equal(onEnv.prepared.int8Qmm, true);
+  assert.deepEqual((toLaunchSpec(buildOk(onEnv.prepared)) as unknown as { extraEnv?: Record<string, string> }).extraEnv, {
+    MLX_ENABLE_INT8_QMM: "1",
+  });
+
+  const onCli = resolved({ args: { "server.int8Qmm": true } });
+  assert.equal(onCli.prepared.int8Qmm, true);
+  assert.equal(resolved({ env: { PI_MLX_MODELS_INT8_QMM: "false" }, global: ok({ server: { int8Qmm: true } }) }).prepared.int8Qmm, false);
+  assert.ok(refused({ global: ok({ server: { int8Qmm: "yes" } }) })[0].includes("true or false"));
+});
+
+test("model.toolParser: validates module name and emits --tool-parser", () => {
+  const { prepared } = resolved({ global: ok({ model: { toolParser: "qwen3_coder" } }) });
+  assert.deepEqual(toLaunchSpec(buildOk(prepared)).extraArgs, ["--tool-parser=qwen3_coder"]);
+  assert.deepEqual(
+    toLaunchSpec(buildOk(resolved({ args: { "model.toolParser": "hermes.v2-1" } }).prepared)).extraArgs,
+    ["--tool-parser=hermes.v2-1"],
+  );
+  for (const bad of ["", "   ", "-leading", "bad name", "bad\nname", "a".repeat(129)]) {
+    assert.ok(refused({ global: ok({ model: { toolParser: bad } }) })[0].includes("tool parser module name"), JSON.stringify(bad));
+  }
+});
+
+test("kvNotices: prefillStepSize <= 512 omits prefill advice, while > 512 or absent includes it", () => {
+  const at512 = kvNotices(launchOf({ global: ok({ server: { kvBits: 4, prefillStepSize: 512 } }) }));
+  assert.equal(at512.warning?.includes("prefill_step_size"), false);
+
+  const at513 = kvNotices(launchOf({ global: ok({ server: { kvBits: 4, prefillStepSize: 513 } }) }));
+  assert.equal(at513.warning?.includes("prefill_step_size"), true);
+
+  const skippedPrefill = kvNotices(
+    launchOf({ global: ok({ server: { kvBits: 4, prefillStepSize: 256 } }) }),
+    new Set(["--prefill-step-size"]),
+  );
+  assert.equal(skippedPrefill.warning?.includes("prefill_step_size"), true);
+});
+
+test("launchWarnings: advises when server.engine is v2 and V1-only flags are active", () => {
+  const { prepared } = resolved({
+    global: ok({
+      server: { engine: "v2", kvBits: 4, promptConcurrency: 2 },
+      model: { draftModel: "org/draft", useDefaultChatTemplate: true },
+    }),
+  });
+  const launch = buildOk(prepared);
+  const warnings = launchWarnings(launch);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes("mlx_lm.server_v2"));
+  assert.ok(warnings[0].includes("--kv-bits"));
+  assert.ok(warnings[0].includes("--draft-model"));
+
+  assert.deepEqual(
+    launchWarnings(launch, new Set(["--kv-bits", "--prompt-concurrency", "--draft-model", "--use-default-chat-template"])),
+    [],
+  );
+});
+
+test("describeEngine: returns empty string for default v1 without int8Qmm, and describes non-default combinations", () => {
+  assert.equal(describeEngine(buildOk(resolved({}).prepared)), "");
+  assert.equal(describeEngine(buildOk(resolved({ global: ok({ server: { engine: "v2" } }) }).prepared)), "engine: v2");
+  assert.equal(
+    describeEngine(buildOk(resolved({ global: ok({ server: { int8Qmm: true } }) }).prepared)),
+    "engine: v1, env: MLX_ENABLE_INT8_QMM=1",
+  );
+  assert.equal(
+    describeEngine(buildOk(resolved({ global: ok({ server: { engine: "v2", int8Qmm: true } }) }).prepared)),
+    "engine: v2, env: MLX_ENABLE_INT8_QMM=1",
+  );
 });

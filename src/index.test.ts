@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { PROVIDER_ID, VENV_PYTHON } from "./config.js";
 import { ACTION, MENU } from "./configmenu.js";
 import { createExtension } from "./index.js";
+import type { ServerEngineId } from "./engine.js";
 import { parseHelpFlags, type ProbeResult, type VersionResult } from "./flagprobe.js";
 import { lastLaunchPath, writeLastLaunch } from "./laststate.js";
 import { MODEL_PRESETS } from "./presets.js";
@@ -125,7 +126,7 @@ async function setup(
     /** Options of the fake ctx: the working directory, whether a UI is attached, the answer dialogs give. */
     ctx?: CtxOptions;
     /** What the flag probe answers; default: an install that lists every flag of the schema. */
-    probe?: () => Promise<ProbeResult>;
+    probe?: (engine?: ServerEngineId) => Promise<ProbeResult>;
     /** What the cheap installed-version query answers; default: mlx-lm 0.32.2. */
     installed?: () => Promise<VersionResult>;
     /** What reads a model's config.json; default: a stand-in answering a 131072 window, so no test reaches the real cache. */
@@ -135,7 +136,7 @@ async function setup(
     /** What the port probe of auto-start finds (true: something answers); default: nothing does. No test opens a socket. */
     probePort?: (host: string, port: number) => Promise<boolean>;
     /** What the runtime precheck of auto-start finds; default: a usable runtime. */
-    runtimeInstalled?: () => Promise<boolean | "timed out">;
+    runtimeInstalled?: (engine?: ServerEngineId) => Promise<boolean | "timed out">;
   } = {},
 ) {
   const fakeModelConfig = makeFakeModelConfig();
@@ -169,9 +170,9 @@ async function setup(
     },
     readModelConfig: options.readModelConfig ?? fakeModelConfig.read,
     settings: options.settings ?? freshSettings(options.env ?? {}),
-    probeFlags: async () => {
+    probeFlags: async (engine) => {
       probeCalls += 1;
-      return options.probe ? options.probe() : ALL_SUPPORTED;
+      return options.probe ? options.probe(engine) : ALL_SUPPORTED;
     },
     installedVersion: async () => {
       installedCalls += 1;
@@ -185,9 +186,9 @@ async function setup(
       portProbes.push({ host, port });
       return options.probePort ? options.probePort(host, port) : false;
     },
-    runtimeInstalled: async () => {
+    runtimeInstalled: async (engine) => {
       runtimeChecks += 1;
-      return options.runtimeInstalled ? options.runtimeInstalled() : true;
+      return options.runtimeInstalled ? options.runtimeInstalled(engine) : true;
     },
     trackBackground: (work) => {
       background.push(work);
@@ -814,7 +815,7 @@ test("an environment warning comes before the config error, and a second refused
 
 const QWEN = MODEL_PRESETS.find((p) => p.key === "qwen3_4b")!;
 const startingNotes = (notes: Note[]) => notes.filter((n) => n.message.startsWith("Starting MLX server with")).map((n) => n.message);
-const PI_FLAG_NAMES = ["mlx-model", "mlx-port", "mlx-host", "mlx-log-level"];
+const PI_FLAG_NAMES = ["mlx-model", "mlx-port", "mlx-host", "mlx-log-level", "mlx-engine"];
 
 /** What a refused start must leave behind: no install, no spawn, and no provider beyond the initial one. */
 function assertNothingHappened(h: Awaited<ReturnType<typeof setup>>) {
@@ -1107,7 +1108,7 @@ test("mlx-start with an unknown flag is refused, with the valid flags listed, an
   await h.commands.get("mlx-start")!("--bogus 1", h.ctx);
 
   assert.deepEqual(errors(h.notes), [
-    "mlx-start failed: unknown flag --bogus (valid flags: --host, --port, --allowed-origins, --log-level, --trust-remote-code, --decode-concurrency, --prompt-concurrency, --prefill-step-size, --prompt-cache-size, --prompt-cache-bytes, --kv-bits, --kv-group-size, --quantized-kv-start, --adapter-path, --draft-model, --num-draft-tokens, --chat-template, --use-default-chat-template, --chat-template-args, --profile)",
+    "mlx-start failed: unknown flag --bogus (valid flags: --host, --port, --allowed-origins, --log-level, --engine, --trust-remote-code, --decode-concurrency, --prompt-concurrency, --prefill-step-size, --prompt-cache-size, --prompt-cache-bytes, --kv-bits, --kv-group-size, --quantized-kv-start, --cache-limit, --int8-qmm, --adapter-path, --draft-model, --num-draft-tokens, --chat-template, --use-default-chat-template, --tool-parser, --chat-template-args, --profile)",
   ]);
   assert.equal(h.notes.length, 1);
   assertNothingHappened(h);
@@ -2289,7 +2290,9 @@ test("a /mlx-stop while the probe is pending abandons the start: no server, no l
 
 // ---- KV quantization: the batching warning on every launch (plan 03-02: SRV-05, D-09, D-10, D-12) ----
 
-const KV_BATCHING_4 = "KV quantization (--kv-bits 4, global file): Disables batching, so requests are served one at a time.";
+const KV_UNFUSED_PREFILL =
+  " Quantized KV attention is unfused and allocates a prefill_step_size x context_length score matrix; set server.prefillStepSize to 512 or lower to avoid memory spikes.";
+const KV_BATCHING_4 = `KV quantization (--kv-bits 4, global file): Disables batching, so requests are served one at a time.${KV_UNFUSED_PREFILL}`;
 
 test("kvBits in the global file reaches argv and each launch shows the batching warning once, at level warning", async () => {
   const settings = freshSettings({});
@@ -2342,7 +2345,9 @@ test("kvBits with decodeConcurrency launches with both flags and the warning say
   await startMlx(h, "qwen3_4b");
 
   assert.deepEqual(h.server.launches[0]?.extraArgs, ["--decode-concurrency=2", "--kv-bits=4"], "nothing is dropped");
-  assert.deepEqual(warningTexts(h.notes), [`${KV_BATCHING_4} --decode-concurrency 2 has no effect while --kv-bits is set.`]);
+  assert.deepEqual(warningTexts(h.notes), [
+    `KV quantization (--kv-bits 4, global file): Disables batching, so requests are served one at a time. --decode-concurrency 2 has no effect while --kv-bits is set.${KV_UNFUSED_PREFILL}`,
+  ]);
   assert.deepEqual(errors(h.notes), []);
 });
 
@@ -2555,7 +2560,7 @@ test("mlx-start still rejects --mlx-lm-version as an unknown flag and does not l
   await h.commands.get("mlx-start")!("qwen3_4b --mlx-lm-version 0.31.1", h.ctx);
 
   assert.deepEqual(errors(h.notes), [
-    "mlx-start failed: unknown flag --mlx-lm-version (valid flags: --host, --port, --allowed-origins, --log-level, --trust-remote-code, --decode-concurrency, --prompt-concurrency, --prefill-step-size, --prompt-cache-size, --prompt-cache-bytes, --kv-bits, --kv-group-size, --quantized-kv-start, --adapter-path, --draft-model, --num-draft-tokens, --chat-template, --use-default-chat-template, --chat-template-args, --profile)",
+    "mlx-start failed: unknown flag --mlx-lm-version (valid flags: --host, --port, --allowed-origins, --log-level, --engine, --trust-remote-code, --decode-concurrency, --prompt-concurrency, --prefill-step-size, --prompt-cache-size, --prompt-cache-bytes, --kv-bits, --kv-group-size, --quantized-kv-start, --cache-limit, --int8-qmm, --adapter-path, --draft-model, --num-draft-tokens, --chat-template, --use-default-chat-template, --tool-parser, --chat-template-args, --profile)",
   ]);
   assertNothingHappened(h);
 });
@@ -6377,6 +6382,74 @@ test("highContextNotice is surfaced for >= 65536 without memory limit and suppre
   await hBounded.commands.get("mlx-start")!("qwen3_4b", hBounded.ctx);
   assert.equal(
     hBounded.notes.some((n) => n.message.includes("with no memory limit")),
+    false,
+  );
+});
+
+test('server.engine: "v2" probes "v2", fails fast when engineUnavailable: true, and passes engine: "v2" to /mlx-init install policy', async () => {
+  const settings = freshSettings({});
+  writeGlobal(settings, { server: { engine: "v2" } });
+  const probedEngines: Array<ServerEngineId | undefined> = [];
+  const h = await setup({
+    settings,
+    probe: async (engine) => {
+      probedEngines.push(engine);
+      return { ok: false, reason: "mlx_lm.server_v2 is not available in the installed mlx-lm.", engineUnavailable: true };
+    },
+  });
+
+  await h.commands.get("mlx-start")!("qwen3_4b", h.ctx);
+
+  assert.deepEqual(probedEngines, ["v2"]);
+  assert.equal(h.server.startCalls.length, 0, "does not spawn server when engineUnavailable is true");
+  assert.deepEqual(errors(h.notes), ["mlx-start failed: mlx_lm.server_v2 is not available in the installed mlx-lm."]);
+
+  await h.commands.get("mlx-init")!("", h.ctx);
+  assert.equal(h.installCalls.at(-1)?.policy?.engine, "v2");
+});
+
+test('server.int8Qmm: true passes extraEnv: { MLX_ENABLE_INT8_QMM: "1" } into server.start LaunchSpec', async () => {
+  const settings = freshSettings({});
+  writeGlobal(settings, { server: { int8Qmm: true } });
+  const h = await setup({ settings });
+
+  await h.commands.get("mlx-start")!("qwen3_4b", h.ctx);
+
+  assert.deepEqual(h.server.launches[0]?.extraEnv, { MLX_ENABLE_INT8_QMM: "1" });
+});
+
+test('server.engine: "v2" + model.adapterPath passes --adapter-path on CLI and does NOT inject adapters into request payloads', async () => {
+  const settings = freshSettings({});
+  writeGlobal(settings, { server: { engine: "v2" }, model: { adapterPath: "/tmp/my-adapter" } });
+  const h = await setup({ settings });
+
+  await h.commands.get("mlx-start")!("qwen3_4b", h.ctx);
+
+  assert.equal(h.server.launches[0]?.engine, "v2");
+  assert.ok(h.server.launches[0]?.extraArgs?.includes("--adapter-path=/tmp/my-adapter"));
+  const hook = h.handlers.get("before_provider_request")!;
+  const out = hook(
+    { payload: { model: QWEN_ID, messages: [{ role: "user", content: "hi" }] } },
+    { model: { provider: PROVIDER_ID, id: QWEN_ID } },
+  ) as Record<string, unknown> | undefined;
+  assert.equal(out?.adapters, undefined);
+});
+
+test("KV quantization without prefillStepSize <= 512 emits the unfused prefill memory warning, and suppresses it when <= 512", async () => {
+  const settingsUnbounded = freshSettings({});
+  writeGlobal(settingsUnbounded, { server: { kvBits: 4 } });
+  const h1 = await setup({ settings: settingsUnbounded });
+  await h1.commands.get("mlx-start")!("qwen3_4b", h1.ctx);
+  assert.ok(
+    warningTexts(h1.notes).some((w) => w.includes("Quantized KV attention is unfused") && w.includes("512")),
+  );
+
+  const settingsBounded = freshSettings({});
+  writeGlobal(settingsBounded, { server: { kvBits: 4, prefillStepSize: 512 } });
+  const h2 = await setup({ settings: settingsBounded });
+  await h2.commands.get("mlx-start")!("qwen3_4b", h2.ctx);
+  assert.equal(
+    warningTexts(h2.notes).some((w) => w.includes("Quantized KV attention is unfused")),
     false,
   );
 });

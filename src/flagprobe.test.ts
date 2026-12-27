@@ -595,3 +595,63 @@ test("parseHelpFlags matches uppercase and underscore flag names", () => {
   const flags = parseHelpFlags("options:\n  --My_Flag VAL  desc\n  --lower-flag  desc\n");
   assert.deepEqual([...flags].sort(), ["--My_Flag", "--lower-flag"]);
 });
+
+test("createFlagProbe probes mlx_lm.server_v2 for engine v2 and caches per version:engine", async () => {
+  const calls: string[][] = [];
+  const p = createFlagProbe({
+    python: "/fake/python",
+    run: async (_cmd, args) => {
+      calls.push([...args]);
+      if (args[0] === "-c") return { code: 0, stdout: "0.33.0\n", timedOut: false, truncated: false };
+      if (args[1] === "mlx_lm.server") {
+        return { code: 0, stdout: "options:\n  --model M\n  --v1-only\n", timedOut: false, truncated: false };
+      }
+      if (args[1] === "mlx_lm.server_v2") {
+        return { code: 0, stdout: "options:\n  --model M\n  --v2-only\n", timedOut: false, truncated: false };
+      }
+      return { code: 1, stdout: "", timedOut: false, truncated: false };
+    },
+  });
+
+  const v1 = await p.probe("v1");
+  const v2 = await p.probe("v2");
+  assert.equal(v1.ok, true);
+  assert.equal(v2.ok, true);
+  if (v1.ok && v2.ok) {
+    assert.equal(v1.flags.has("--v1-only"), true);
+    assert.equal(v1.flags.has("--v2-only"), false);
+    assert.equal(v2.flags.has("--v2-only"), true);
+    assert.equal(v2.flags.has("--v1-only"), false);
+  }
+  const helpCallsBeforeCache = calls.filter((a) => a[0] === "-m").length;
+  assert.equal(helpCallsBeforeCache, 2);
+
+  await p.probe("v1");
+  await p.probe("v2");
+  const helpCallsAfterCache = calls.filter((a) => a[0] === "-m").length;
+  assert.equal(helpCallsAfterCache, 2, "both engines should hit the cache");
+});
+
+test("createFlagProbe returns engineUnavailable: true when v2 --help exits non-zero, and not for v1", async () => {
+  const p = createFlagProbe({
+    python: "/fake/python",
+    run: async (_cmd, args) => {
+      if (args[0] === "-c") return { code: 0, stdout: "0.32.2\n", timedOut: false, truncated: false };
+      return { code: 1, stdout: "", timedOut: false, truncated: false };
+    },
+  });
+
+  const v2 = await p.probe("v2");
+  assert.equal(v2.ok, false);
+  if (!v2.ok) {
+    assert.equal(v2.engineUnavailable, true);
+    assert.match(v2.reason, /mlx_lm\.server_v2 is not available/);
+  }
+
+  const v1 = await p.probe("v1");
+  assert.equal(v1.ok, false);
+  if (!v1.ok) {
+    assert.equal(v1.engineUnavailable, undefined);
+    assert.match(v1.reason, /mlx_lm\.server --help exited with 1/);
+  }
+});
