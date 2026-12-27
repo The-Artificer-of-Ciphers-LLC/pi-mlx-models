@@ -4,6 +4,8 @@ All notable changes to `@taoc/pi-mlx-models` are listed here. Releases before 0.
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-27
+
 ### Added
 
 - **Opt-in `mlx_lm.server_v2` engine (`server.engine`).** Added `server.engine` (`"v1"` or `"v2"`, default `"v1"`), `--engine` on `/mlx-start`, `--mlx-engine` pi flag, and `PI_MLX_MODELS_ENGINE` environment variable. Selecting `"v2"` installs `mlx-lm[server]` on `/mlx-init`, launches `mlx_lm.server_v2`, warns when unsupported `v1`-only flags are set, and distinguishes `/health` `stalled` from `unavailable` in `/mlx-status`.
