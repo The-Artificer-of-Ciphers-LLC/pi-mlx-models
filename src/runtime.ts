@@ -3,6 +3,7 @@ import { existsSync, lstatSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { DEFAULT_PIP_INDEX, VENV_DIR, VENV_PYTHON } from "./config.js";
 import { cleanLabel, clipDiagnostic } from "./diagnostic.js";
+import { engineOf, type ServerEngineId } from "./engine.js";
 
 export type RuntimeEvent = {
   phase: "python" | "venv" | "pip" | "mlx-lm";
@@ -33,6 +34,7 @@ export interface RunOptions {
 export interface InstallPolicy {
   version: string;
   pipIndex?: string;
+  engine?: ServerEngineId;
 }
 
 /** The mlx-lm floor used when the version floats (D-05). */
@@ -241,19 +243,26 @@ export type RuntimeCheck = "installed" | "missing" | "timed out";
  * is not a reason to say "run /mlx-init"). Runs only the fixed command the installer already runs (`-c "import mlx_lm"`),
  * with no user text, and never throws.
  */
-export async function runtimeCheck(host: RuntimeHost = systemHost): Promise<RuntimeCheck> {
+export async function runtimeCheck(
+  host: RuntimeHost = systemHost,
+  options?: { engine?: ServerEngineId },
+): Promise<RuntimeCheck> {
+  const importStmt = options?.engine === "v2" ? "import mlx_lm, mlx_lm.server_v2" : "import mlx_lm";
   try {
     if (!host.exists(VENV_PYTHON)) return "missing";
-    await host.run(VENV_PYTHON, ["-c", "import mlx_lm"], undefined, { timeoutMs: IMPORT_CHECK_TIMEOUT_MS });
+    await host.run(VENV_PYTHON, ["-c", importStmt], undefined, { timeoutMs: IMPORT_CHECK_TIMEOUT_MS });
     return "installed";
   } catch (error) {
     return error instanceof RunTimeoutError ? "timed out" : "missing";
   }
 }
 
-/** True when the venv Python exists and can import mlx_lm: the one answer to "has /mlx-init been run". A timeout is false. */
-export async function runtimeInstalled(host: RuntimeHost = systemHost): Promise<boolean> {
-  return (await runtimeCheck(host)) === "installed";
+/** True when the venv Python exists and can import mlx_lm (and server_v2 when engine is v2): the one answer to "has /mlx-init been run". A timeout is false. */
+export async function runtimeInstalled(
+  host: RuntimeHost = systemHost,
+  options?: { engine?: ServerEngineId },
+): Promise<boolean> {
+  return (await runtimeCheck(host, options)) === "installed";
 }
 
 /** Minor version of the venv's own interpreter, or null when it cannot be run or its output is not a Python 3 version. */
@@ -293,11 +302,11 @@ export async function ensureInstalled(options: {
   // One element each, built from a validated value: a value can never become a second pip argument (D-18).
   const index = policy.pipIndex ?? DEFAULT_PIP_INDEX;
   const indexArg = `--index-url=${index}`;
-  const mlxLmSpec = policy.version === "latest" ? MLX_LM_FLOOR : `mlx-lm==${policy.version}`;
+  const mlxLmSpec = engineOf(policy.engine).pipSpec(policy.version, MLX_LM_FLOOR);
   // What events and failures say about the index: already validated, and still cleaned and clipped (T-03-18).
   const shownIndex = clipDiagnostic(cleanLabel(index), 200, "start");
 
-  if (!options.upgrade && (await runtimeInstalled(host))) {
+  if (!options.upgrade && (await runtimeInstalled(host, { engine: policy.engine }))) {
     emit({ phase: "mlx-lm", state: "done", detail: "mlx-lm already installed" });
     return;
   }

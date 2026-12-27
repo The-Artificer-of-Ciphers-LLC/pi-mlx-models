@@ -26,14 +26,14 @@ Local MLX model launcher for [pi](https://pi.dev) on Apple Silicon.
 - Layered configuration: a global file, a project file, environment variables and flags
 - Named profiles per model, and sampling values that also reach the requests pi sends
 - The context window pi is told about each model is read from the model's own `config.json`
-- Server tuning: concurrency, prompt cache and KV cache options, draft model, adapter, chat template
+- Server tuning: concurrency, prompt cache and KV cache options, draft model, adapter, chat template, tool parser (`--tool-parser`), opt-in `mlx_lm.server_v2` engine (`server.engine: "v2"`), and MLX 0.33+ tuning (`--cache-limit`, `MLX_ENABLE_INT8_QMM`)
 - A permission check for settings that run code or open the network
 - Startup progress with stage and status updates and a warm-up timer
 - Provider models appear only when the server is actually ready
 
 ## Requirements
 
-- macOS on Apple Silicon
+- macOS on Apple Silicon (macOS 15+ for prebuilt `mlx 0.33+` wheels; older macOS requires building from source or pinning an older `mlx`)
 - Python 3.11 or newer (to use another interpreter, see [How to use a different Python](https://github.com/The-Artificer-of-Ciphers-LLC/pi-mlx-models/blob/main/docs/how-to/configure-the-server.md#use-a-different-python))
 
 ## Install

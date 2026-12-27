@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { DEFAULT_HOST, DEFAULT_PORT, HF_HOME, VENV_PYTHON, deriveBaseUrl } from "./config.js";
 import { clipDiagnostic } from "./diagnostic.js";
+import { engineOf, type ServerEngineId } from "./engine.js";
 import { probePort, waitForPortFree } from "./port.js";
 
 export type ServerEvent =
@@ -46,11 +47,20 @@ export interface LaunchSpec {
   extraArgs: readonly string[];
   /** Optional adapter path sent in the warm-up chat completion body. */
   warmupAdapters?: string;
+  /** Server engine (`"v1"` or `"v2"`). Defaults to `"v1"`. */
+  engine?: ServerEngineId;
+  /** Extra environment variables merged into the spawned server process environment. */
+  extraEnv?: Readonly<Record<string, string>>;
 }
 
 /** The machine-facing seam: real child/fetch/timers in production, fakes in tests. */
 export interface ServerHost {
-  spawn(model: string, address: ServerAddress, extraArgs?: readonly string[]): ServerProcess;
+  spawn(
+    model: string,
+    address: ServerAddress,
+    extraArgs?: readonly string[],
+    launchOptions?: { engine?: ServerEngineId; extraEnv?: Readonly<Record<string, string>> },
+  ): ServerProcess;
   fetch: typeof fetch;
   sleep(ms: number): Promise<void>;
   /** True when something already holds host:port (a connect or an exclusive bind says so). */
@@ -83,8 +93,13 @@ export interface SystemHostOptions {
  * The module-form launch argv: the Phase 1 argv unchanged, then `extraArgs`. A launch that sets nothing
  * therefore has the exact argv it had before layered configuration existed.
  */
-export function buildServerArgs(model: string, address: ServerAddress, extraArgs: readonly string[] = []): string[] {
-  return ["-m", "mlx_lm.server", "--model", model, "--host", address.host, "--port", String(address.port), ...extraArgs];
+export function buildServerArgs(
+  model: string,
+  address: ServerAddress,
+  extraArgs: readonly string[] = [],
+  engine: ServerEngineId = "v1",
+): string[] {
+  return engineOf(engine).buildArgs(model, address, extraArgs);
 }
 
 function sanitizeServerEnv(base: NodeJS.ProcessEnv, overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -117,17 +132,22 @@ export function killProcess(proc: ServerProcess, signal: NodeJS.Signals): void {
 /** The real child/fetch/timer host. Tests point `command`/`buildArgs` at a stub process. */
 export function createSystemHost(options: SystemHostOptions = {}): ServerHost {
   const command = options.command ?? VENV_PYTHON;
-  const buildArgs = options.buildArgs ?? buildServerArgs;
   return {
-    spawn: (model, address, extraArgs = []) =>
-      spawn(command, buildArgs(model, address, extraArgs), {
+    spawn: (model, address, extraArgs = [], launchOptions) => {
+      const args = options.buildArgs
+        ? options.buildArgs(model, address, extraArgs)
+        : engineOf(launchOptions?.engine).buildArgs(model, address, extraArgs);
+      const envOverrides =
+        launchOptions?.extraEnv || options.env ? { ...launchOptions?.extraEnv, ...options.env } : undefined;
+      return spawn(command, args, {
         // PYTHONSAFEPATH keeps the working directory off sys.path, so a cloned project directory cannot
         // shadow mlx_lm with its own module (Python before 3.11 ignores the variable).
-        env: sanitizeServerEnv(process.env, options.env),
+        env: sanitizeServerEnv(process.env, envOverrides),
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      }),
+      });
+    },
     fetch: (input, init) => fetch(input, init),
     // Unref'd so a losing kill-wait race cannot hold pi open for the rest of its window.
     sleep: (ms) =>
@@ -470,7 +490,14 @@ export function createMlxServer(
         );
       }
 
-      const proc = host.spawn(model, address, extraArgs);
+      const spawnOptions = {
+        ...(launch?.engine ? { engine: launch.engine } : {}),
+        ...(launch?.extraEnv ? { extraEnv: launch.extraEnv } : {}),
+      };
+      const proc =
+        Object.keys(spawnOptions).length > 0
+          ? host.spawn(model, address, extraArgs, spawnOptions)
+          : host.spawn(model, address, extraArgs);
       let resolveExit!: () => void;
       let resolveClose!: () => void;
       const onParentExit = () => {

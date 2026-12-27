@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { cleanLabel, clipDiagnostic } from "./diagnostic.js";
+import { DEFAULT_SERVER_ENGINE, engineOf, type ServerEngineId } from "./engine.js";
 
 /**
  * Which server flags the installed mlx-lm supports is decided by asking it (D-18): the venv's python prints
@@ -14,7 +15,7 @@ import { cleanLabel, clipDiagnostic } from "./diagnostic.js";
 
 export type ProbeResult =
   | { ok: true; version: string; flags: ReadonlySet<string> }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; engineUnavailable?: boolean };
 
 /** The answer of the cheap version query: the installed mlx-lm version, or why it could not be read. */
 export type VersionResult = { ok: true; version: string } | { ok: false; reason: string };
@@ -45,7 +46,6 @@ const REASON_MAX = 160;
 const VERSION_TEXT = /^[0-9A-Za-z.+!-]{1,32}$/;
 
 const VERSION_ARGS = ["-c", "import importlib.metadata as m; print(m.version('mlx-lm'))"] as const;
-const HELP_ARGS = ["-m", "mlx_lm.server", "--help"] as const;
 
 /**
  * The `--flag` names of an argparse help text. Only the options section counts: an option line is two spaces and a
@@ -176,7 +176,9 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
  * A probe over one python. `probe()` never throws: any trouble is `{ ok: false, reason }`, and a failure is never
  * cached, so the next launch tries again.
  */
-export function createFlagProbe(deps: FlagProbeDeps): { probe(): Promise<ProbeResult>; installedVersion(): Promise<VersionResult> } {
+export function createFlagProbe(
+  deps: FlagProbeDeps,
+): { probe(engine?: ServerEngineId): Promise<ProbeResult>; installedVersion(): Promise<VersionResult> } {
   const run = deps.run ?? runProbeCommand;
   const limits = { timeoutMs: deps.timeoutMs ?? DEFAULT_TIMEOUT_MS, maxBytes: deps.maxBytes ?? DEFAULT_MAX_BYTES };
   const cache = new Map<string, ReadonlySet<string>>();
@@ -196,20 +198,26 @@ export function createFlagProbe(deps: FlagProbeDeps): { probe(): Promise<ProbeRe
     return { version };
   };
 
-  const readHelp = async (version: string, env: NodeJS.ProcessEnv): Promise<ProbeResult> => {
+  const readHelp = async (version: string, engine: ServerEngineId, env: NodeJS.ProcessEnv): Promise<ProbeResult> => {
+    const spec = engineOf(engine);
     let result: ProbeCommandResult;
     try {
-      result = await run(deps.python, HELP_ARGS, { env, ...limits });
+      result = await run(deps.python, spec.helpArgs, { env, ...limits });
     } catch (error) {
-      return failure(`could not run mlx_lm.server --help (${errorText(error)})`);
+      return failure(`could not run ${spec.pythonModule} --help (${errorText(error)})`);
     }
-    if (result.timedOut) return failure(`mlx_lm.server --help timed out after ${Math.round(limits.timeoutMs / 1000)} s`);
-    if (result.truncated) return failure(`mlx_lm.server --help printed too much output (over ${Math.round(limits.maxBytes / 1024)} KiB)`);
-    if (result.code !== 0) return failure(`mlx_lm.server --help exited with ${result.code ?? "a signal"}`);
+    if (result.timedOut) return failure(`${spec.pythonModule} --help timed out after ${Math.round(limits.timeoutMs / 1000)} s`);
+    if (result.truncated) return failure(`${spec.pythonModule} --help printed too much output (over ${Math.round(limits.maxBytes / 1024)} KiB)`);
+    if (result.code !== 0) {
+      if (engine === "v2") {
+        return { ok: false, reason: reasonText(spec.missingGuidance), engineUnavailable: true };
+      }
+      return failure(`mlx_lm.server --help exited with ${result.code ?? "a signal"}`);
+    }
     const flags = parseHelpFlags(result.stdout);
     if (flags.size === 0) return failure("the help text lists no recognizable flags");
     if (!flags.has("--model")) return failure("the help text does not list --model");
-    cache.set(version, flags);
+    cache.set(`${version}:${engine}`, flags);
     return { ok: true, version, flags };
   };
 
@@ -219,17 +227,18 @@ export function createFlagProbe(deps: FlagProbeDeps): { probe(): Promise<ProbeRe
       const read = await readVersion(probeEnv(deps.env ?? process.env));
       return "reason" in read ? { ok: false, reason: reasonText(read.reason) } : { ok: true, version: read.version };
     },
-    async probe() {
+    async probe(engine: ServerEngineId = DEFAULT_SERVER_ENGINE) {
       const env = probeEnv(deps.env ?? process.env);
       const read = await readVersion(env);
       if ("reason" in read) return failure(read.reason);
       const { version } = read;
-      const cached = cache.get(version);
+      const key = `${version}:${engine}`;
+      const cached = cache.get(key);
       if (cached !== undefined) return { ok: true, version, flags: cached };
-      let pending = inFlight.get(version);
+      let pending = inFlight.get(key);
       if (pending === undefined) {
-        pending = readHelp(version, env).finally(() => inFlight.delete(version));
-        inFlight.set(version, pending);
+        pending = readHelp(version, engine, env).finally(() => inFlight.delete(key));
+        inFlight.set(key, pending);
       }
       return pending;
     },

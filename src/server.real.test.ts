@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import { execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMlxServer, createSystemHost, type ServerHost } from "./server.js";
@@ -21,8 +21,8 @@ function stubHost(env: Record<string, string>) {
   const children: ChildProcess[] = [];
   const host: ServerHost = {
     ...base,
-    spawn: (model, address) => {
-      const child = base.spawn(model, address) as ChildProcess;
+    spawn: (model, address, extraArgs, launchOptions) => {
+      const child = base.spawn(model, address, extraArgs, launchOptions) as ChildProcess;
       children.push(child);
       return child;
     },
@@ -395,4 +395,34 @@ test("a module in the child's cwd is not imported by the safe spawn, but is when
   const unsafe = createSystemHost({ command: "python3", buildArgs: moduleArgs, cwd: dir, env: { PYTHONSAFEPATH: "" } });
   const control = await runToEnd(unsafe.spawn("m", address) as ChildProcess);
   assert.ok(control.stdout.includes("SHADOW-RAN"), "premise: a cwd module shadows imports without the protection");
+});
+
+test("createMlxServer forwards launch.extraEnv to the spawned stub process", { timeout: 30_000 }, async (t) => {
+  const port = await freePort();
+  const dir = mkdtempSync(join(tmpdir(), "pi-mlx-env-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const envFile = join(dir, "env.json");
+  const { host, children } = stubHost({ STUB_MODE: "ok", STUB_ENV_FILE: envFile });
+  t.after(() => killAll(children));
+
+  const server = createMlxServer({
+    host,
+    address: { host: "127.0.0.1", port },
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    healthPollMs: 25,
+    warmupPollMs: 25,
+    killWaitMs: 1000,
+  });
+
+  await server.start("stub/model", undefined, {
+    address: { host: "127.0.0.1", port },
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    extraArgs: [],
+    engine: "v2",
+    extraEnv: { MLX_ENABLE_INT8_QMM: "1" },
+  });
+  await server.stop();
+
+  const recorded = JSON.parse(readFileSync(envFile, "utf8")) as { MLX_ENABLE_INT8_QMM: string | null };
+  assert.equal(recorded.MLX_ENABLE_INT8_QMM, "1");
 });

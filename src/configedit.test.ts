@@ -213,7 +213,7 @@ test("editableKeys labels: the row path where the file has it, the name inside t
 });
 
 /** A text each kind of row accepts somewhere in the table; the first one a row takes is its sample. */
-const SAMPLES = ["5", "64", "0.5", "true", "INFO", "latest", "localhost", "http://localhost:8080/v1", "https://pypi.org/simple", '{"a":1}', "text,image", "a,b", "###", "/tmp/example.json", "org/model"];
+const SAMPLES = ["5", "64", "0.5", "true", "INFO", "v2", "latest", "localhost", "http://localhost:8080/v1", "https://pypi.org/simple", '{"a":1}', "text,image", "a,b", "###", "/tmp/example.json", "org/model"];
 
 test("editableKeys offers only keys the file reader accepts: a sample value for every key of every scope passes the whole-file validation", (t) => {
   const dir = tempDir(t);

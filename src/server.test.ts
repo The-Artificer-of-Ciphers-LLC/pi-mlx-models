@@ -976,3 +976,80 @@ test("createSystemHost sanitizes PYTHONPATH/PYTHONHOME and sets PYTHONUNBUFFERED
     else process.env.PYTHONHOME = prev.PYTHONHOME;
   }
 });
+
+test("buildServerArgs with engine v2 uses mlx_lm.server_v2", () => {
+  assert.deepEqual(buildServerArgs("m", { host: "127.0.0.1", port: 8080 }, ["--kv-bits=4"], "v2"), [
+    "-m",
+    "mlx_lm.server_v2",
+    "--model",
+    "m",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "8080",
+    "--kv-bits=4",
+  ]);
+});
+
+test("createMlxServer.start passes 3 args to host.spawn by default and 4th arg only when engine or extraEnv is set", async () => {
+  const spawnCalls: unknown[][] = [];
+  const base = makeHost();
+  const host: ServerHost = {
+    ...base.host,
+    spawn: (...args) => {
+      spawnCalls.push(args);
+      return base.host.spawn(args[0], args[1], args[2]);
+    },
+  };
+  const server = createMlxServer({ ...opts, host });
+
+  await server.start("m", undefined, {
+    address: { host: "127.0.0.1", port: 8080 },
+    baseUrl: "http://127.0.0.1:8080/v1",
+    extraArgs: ["--flag"],
+  });
+  assert.equal(spawnCalls[0].length, 3);
+
+  await server.start("m", undefined, {
+    address: { host: "127.0.0.1", port: 8080 },
+    baseUrl: "http://127.0.0.1:8080/v1",
+    extraArgs: ["--flag"],
+    engine: "v2",
+    extraEnv: { MLX_ENABLE_INT8_QMM: "1" },
+  });
+  assert.equal(spawnCalls[1].length, 4);
+  assert.deepEqual(spawnCalls[1][3], {
+    engine: "v2",
+    extraEnv: { MLX_ENABLE_INT8_QMM: "1" },
+  });
+});
+
+test("createSystemHost uses launchOptions.engine when buildArgs is omitted and merges launchOptions.extraEnv", async () => {
+  const sys = createSystemHost({
+    command: process.execPath,
+    env: { TEST_HOST_OVERRIDE: "from-options" },
+    buildArgs: () => [
+      "-e",
+      "process.stdout.write(JSON.stringify({ qmm: process.env.MLX_ENABLE_INT8_QMM ?? null, ov: process.env.TEST_HOST_OVERRIDE ?? null }))",
+    ],
+  });
+  const proc = sys.spawn("m", { host: "127.0.0.1", port: 8080 }, [], {
+    engine: "v2",
+    extraEnv: { MLX_ENABLE_INT8_QMM: "1", TEST_HOST_OVERRIDE: "from-launch" },
+  });
+  await new Promise<void>((resolve, reject) => {
+    let out = "";
+    proc.stdout?.on("data", (d) => (out += d.toString()));
+    proc.on("error", reject);
+    proc.on("close", () => {
+      assert.deepEqual(JSON.parse(out), { qmm: "1", ov: "from-options" });
+      resolve();
+    });
+  });
+
+  // When buildArgs is not overridden, launchOptions.engine selects mlx_lm.server_v2 (verify via missing binary argv or script).
+  const defaultSys = createSystemHost({ command: "/no/such/python-for-test" });
+  const badProc = defaultSys.spawn("m", { host: "127.0.0.1", port: 8080 }, [], { engine: "v2" }) as { spawnargs?: string[] };
+  assert.deepEqual(badProc.spawnargs?.slice(1), ["-m", "mlx_lm.server_v2", "--model", "m", "--host", "127.0.0.1", "--port", "8080"]);
+  (badProc as unknown as ServerProcess).on("error", () => {});
+});

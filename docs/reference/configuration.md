@@ -96,6 +96,7 @@ The **Flag** column is the `mlx_lm.server` flag the setting becomes. Host and po
 | `server.port` | integer 1 to 65535 | `8080` | `--port` | `--port` | `--mlx-port` | `PI_MLX_MODELS_PORT` |
 | `server.allowedOrigins` | list of non-empty strings without commas or spaces | none | `--allowed-origins` | `--allowed-origins` (comma-separated) | | |
 | `server.logLevel` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` | none | `--log-level` | `--log-level` | `--mlx-log-level` | |
+| `server.engine` | `v1` or `v2` | `v1` | none (selects Python module) | `--engine` | `--mlx-engine` | `PI_MLX_MODELS_ENGINE` |
 | `server.trustRemoteCode` | `true` or `false` | `false` | `--trust-remote-code` | `--trust-remote-code` (no value) | | |
 | `server.decodeConcurrency` | integer of at least 1 | none | `--decode-concurrency` | `--decode-concurrency` | | |
 | `server.promptConcurrency` | integer of at least 1 | none | `--prompt-concurrency` | `--prompt-concurrency` | | |
@@ -105,11 +106,14 @@ The **Flag** column is the `mlx_lm.server` flag the setting becomes. Host and po
 | `server.kvBits` | one of `2`, `3`, `4`, `5`, `6`, `8` (`7` is rejected) | none | `--kv-bits` | `--kv-bits` | | |
 | `server.kvGroupSize` | one of `32`, `64`, `128` | none | `--kv-group-size` | `--kv-group-size` | | |
 | `server.quantizedKvStart` | integer of at least 0 | none | `--quantized-kv-start` | `--quantized-kv-start` | | |
+| `server.cacheLimit` | integer number of bytes, at least 1 | none | `--cache-limit` | `--cache-limit` | | |
+| `server.int8Qmm` | `true` or `false` | `false` | none (sets `MLX_ENABLE_INT8_QMM=1`) | `--int8-qmm` (no value) | | `PI_MLX_MODELS_INT8_QMM` |
 | `model.adapterPath` | non-empty path | none | `--adapter-path` | `--adapter-path` | | |
 | `model.draftModel` | non-empty model id | none | `--draft-model` | `--draft-model` | | |
 | `model.numDraftTokens` | integer of at least 1 | none | `--num-draft-tokens` | `--num-draft-tokens` | | |
 | `model.chatTemplate` | path to a template file | none | `--chat-template` | `--chat-template` | | |
 | `model.useDefaultChatTemplate` | `true` or `false` | `false` | `--use-default-chat-template` | `--use-default-chat-template` (no value) | | |
+| `model.toolParser` | non-empty string of letters, digits, `.`, `_`, `-` (1 to 128 characters) | none | `--tool-parser` | `--tool-parser` | | |
 | `model.chatTemplateArgs` | JSON object | none | `--chat-template-args` | `--chat-template-args` (a JSON string) | | |
 | `model.sampling.temperature` | number of at least 0 | none | `--temp` | | | |
 | `model.sampling.topP` | number above 0 and at most 1 | none | `--top-p` | | | |
@@ -155,6 +159,8 @@ A valued flag is passed to the server as one argument, `--flag=value`. The `--ho
 |----------|-------|
 | `PI_MLX_MODELS_PORT` | A value that is not a whole number from 1 to 65535, including an empty value, is ignored with a warning. |
 | `PI_MLX_MODELS_HOST` | An empty value counts as unset. |
+| `PI_MLX_MODELS_ENGINE` | `v1` or `v2`. An invalid value is ignored with a warning. An empty value counts as unset. |
+| `PI_MLX_MODELS_INT8_QMM` | `true` or `false`. An invalid value is ignored with a warning. An empty value counts as unset. |
 | `PI_MLX_MODELS_BASE_URL` | An empty value counts as unset. |
 | `PI_MLX_MODELS_DEFAULT_MODEL` | |
 | `PI_MLX_MODELS_AUTO_START` | `true` or `false`. An invalid value is ignored with a warning. An empty value counts as unset. It beats the global file, so `false` turns auto-start off whatever the file says. See [Auto-start](#auto-start). |
@@ -176,9 +182,22 @@ The extension also reads four variables that belong to Hugging Face, not to this
 | `HF_ENDPOINT` | The Hub's base URL. Used only when it is a plain `https` URL without credentials, a query string or a fragment; otherwise `https://huggingface.co` is used. |
 | `HF_HUB_CACHE` | The cache directory looked in first. Default: `<agent dir>/pi-mlx-models/models/hub`. An empty value counts as unset. |
 
+### Server engine (v1 and v2)
+
+`server.engine` selects which Python server module `/mlx-start` launches:
+
+- `v1` (the default) runs `mlx_lm.server` and installs `mlx-lm`.
+- `v2` runs `mlx_lm.server_v2` and installs the `mlx-lm[server]` extra when `/mlx-init` or first-start installation runs.
+
+Differences between the engines:
+
+- **`/health` probing.** `/mlx-status` probes `/health`. A `503` response with `{"status": "stalled"}` is reported as `engine stalled (/health returned 503); run /mlx-restart`. Other `503` responses (such as `unavailable`) are reported as `generation worker died (/health returned 503); run /mlx-restart`.
+- **Unsupported `v1`-only flags.** When `server.engine` is `v2`, setting `--kv-bits`, `--kv-group-size`, `--quantized-kv-start`, `--draft-model`, `--num-draft-tokens`, `--prompt-concurrency`, or `--use-default-chat-template` (when not skipped by the flag probe) emits a warning that `mlx_lm.server_v2` does not support them yet.
+- **Adapter forwarding.** `v1` passes `--adapter-path` at launch and forwards `adapters` on each request. `v2` passes `--adapter-path` at launch only and does not forward per-request `adapters`.
+
 ## Performance and KV cache options
 
-Eight `server` keys tune throughput and memory. They have no default of their own and no environment variable or pi flag: a key that no source sets is not passed, and mlx-lm uses its own default. They are server-wide, not per model, and can be set in either file or typed after `/mlx-start` with the flag in the Flag column above.
+Ten `server` keys tune throughput and memory. They have no default of their own (except `int8Qmm`, which defaults to `false`) and can be set in either file or typed after `/mlx-start` with the flag in the Flag column above (`server.int8Qmm` also has `PI_MLX_MODELS_INT8_QMM`). Keys without a value set are not passed, and mlx-lm uses its own default.
 
 | Key | mlx-lm's own default | First mlx-lm release with the flag |
 |-----|----------------------|------------------------------------|
@@ -190,10 +209,14 @@ Eight `server` keys tune throughput and memory. They have no default of their ow
 | `kvBits` | none (no quantization) | 0.32.0 |
 | `kvGroupSize` | 64 | 0.32.0 |
 | `quantizedKvStart` | 5000 | 0.32.0 |
+| `cacheLimit` | none (no cache limit) | 0.33.0 (`v2` only) |
+| `int8Qmm` | `false` (`MLX_ENABLE_INT8_QMM` unset) | `mlx >= 0.33.0` |
+
+`cacheLimit` passes `--cache-limit` (a plain integer number of bytes, at least 1, such as `1073741824` for 1 GiB) and applies to `mlx_lm.server_v2` (`server.engine: "v2"`). `int8Qmm` (`--int8-qmm`, `PI_MLX_MODELS_INT8_QMM`) sets `MLX_ENABLE_INT8_QMM=1` in the server process environment for both `v1` and `v2`, enabling Int8 quantized matrix multiplication when `mlx >= 0.33.0` is installed.
 
 mlx-lm 0.31.0 was yanked from PyPI because of a KV cache cross-contamination bug, so 0.31.1 is the first usable release for the prefill and prompt cache flags. An install that lacks a flag skips it with a notice; see [Flags the installed mlx-lm does not support](#flags-the-installed-mlx-lm-does-not-support).
 
-Checks are sanity checks only: concurrency, prefill, prompt cache and `quantizedKvStart` values are integers, at least 1 (`quantizedKvStart` at least 0), while `kvBits` must be one of `2`, `3`, `4`, `5`, `6`, `8` (`7` is rejected) and `kvGroupSize` must be one of `32`, `64`, `128`. There is no upper bound on concurrency or cache sizes, because mlx-lm decides what the hardware can take. `promptCacheBytes` is a plain integer number of bytes, for example `8589934592` for 8 GiB; size words such as `8GB` are not accepted.
+Checks are sanity checks only: concurrency, prefill, prompt cache, `cacheLimit` and `quantizedKvStart` values are integers, at least 1 (`quantizedKvStart` at least 0), while `kvBits` must be one of `2`, `3`, `4`, `5`, `6`, `8` (`7` is rejected) and `kvGroupSize` must be one of `32`, `64`, `128`. There is no upper bound on concurrency or cache sizes, because mlx-lm decides what the hardware can take. `promptCacheBytes` and `cacheLimit` are plain integer numbers of bytes, for example `8589934592` for 8 GiB; size words such as `8GB` are not accepted.
 
 ### Quantized KV cache
 
@@ -202,6 +225,8 @@ Setting `kvBits` turns on KV cache quantization, which saves memory on long sess
 ```
 KV quantization (--kv-bits 4, global file): Disables batching, so requests are served one at a time.
 ```
+
+- When `prefillStepSize` is unset or above `512`, the warning adds that quantized KV attention is unfused and allocates a `prefill_step_size x context_length` score matrix, and advises setting `server.prefillStepSize` to `512` or lower to avoid memory spikes.
 
 - `decodeConcurrency` or `promptConcurrency` above 1 together with `kvBits` still launches. The warning adds that they have no effect while `--kv-bits` is set, for example `--decode-concurrency 2 has no effect while --kv-bits is set.`
 - `kvGroupSize` or `quantizedKvStart` without `kvBits` still launches. One info note says the flag has no effect without `--kv-bits`.
@@ -212,7 +237,7 @@ Limits that MLX enforces at runtime:
 
 ## mlx-lm version and install source
 
-`/mlx-init` installs mlx-lm into the virtual environment. Two settings control what it installs and where from.
+`/mlx-init` installs mlx-lm into the virtual environment. `mlx >= 0.33.0` ships prebuilt wheels for macOS 15+ only. Two settings control what `/mlx-init` installs and where from.
 
 **`mlxLm.version`** is one of:
 
@@ -364,7 +389,7 @@ A value from `limits` always wins over what is detected. The values are held for
 
 ### Context window
 
-The window is the value of `max_position_embeddings` in the model's `config.json`. A `text_config.max_position_embeddings` that is a positive integer is used first, because multimodal models such as gemma-4 and KAT-Coder keep the value there and have none at the top level. Otherwise the top-level value is used. A value that is missing, not an integer, zero or negative counts as unreadable.
+The window is the first positive integer found in the model's `config.json` across these seven keys in order: `max_position_embeddings`, `n_positions`, `max_seq_len`, `seq_length`, `max_sequence_length`, `max_seq_length`, `seq_len`. Nested blocks `text_config`, `llm_config`, and `language_config` are checked in that order before the top-level object, because multimodal and some decoder architectures keep the value there and have none at the top level. A value that is missing, not an integer, zero or negative counts as unreadable.
 
 Where the file is looked for, in order:
 
@@ -490,6 +515,7 @@ Registered when the extension loads. Each is read at every start.
 | `--mlx-port` | Port, 1 to 65535 |
 | `--mlx-host` | Host or address |
 | `--mlx-log-level` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` |
+| `--mlx-engine` | `v1` (`mlx_lm.server`) or `v2` (`mlx_lm.server_v2`) |
 
 ## Settings that ask for permission
 

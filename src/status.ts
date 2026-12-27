@@ -19,6 +19,7 @@ export interface HealthEndpointProbe {
   answers: boolean;
   ok: boolean;
   status?: number;
+  detail?: string;
 }
 
 export interface HealthProbe {
@@ -37,18 +38,79 @@ export interface HealthProbeDeps {
   timeoutMs?: number;
 }
 
+const HEALTH_BODY_MAX_BYTES = 4096;
+const HEALTH_DETAIL_MAX_CHARS = 64;
+
+/** Read up to 4096 bytes of JSON body and extract `body.status` when it is a short non-empty string. Never throws. */
+async function readHealthDetail(res: Response): Promise<string | undefined> {
+  let text = "";
+  try {
+    if (!res.body) {
+      text = (await res.text()).slice(0, HEALTH_BODY_MAX_BYTES);
+    } else {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (total < HEALTH_BODY_MAX_BYTES) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const remaining = HEALTH_BODY_MAX_BYTES - total;
+          if (value.byteLength > remaining) {
+            chunks.push(value.subarray(0, remaining));
+            total += remaining;
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          chunks.push(value);
+          total += value.byteLength;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      text = Buffer.concat(chunks, total).toString("utf8");
+    }
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const raw = (parsed as { status?: unknown }).status;
+    if (typeof raw !== "string") return undefined;
+    const cleaned = cleanLabel(raw).trim();
+    if (cleaned.length === 0 || cleaned.length > HEALTH_DETAIL_MAX_CHARS) return undefined;
+    return cleaned;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function probeHealthEndpoint(options: { baseUrl: string; timeoutMs: number }): Promise<HealthEndpointProbe> {
   const healthUrl = `${options.baseUrl.replace(/\/v1\/?$/, "")}/health`;
   try {
     const res = await fetch(healthUrl, { signal: AbortSignal.timeout(options.timeoutMs) });
-    await res.body?.cancel().catch(() => {});
-    if (res.status === 200) return { answers: true, ok: true, status: 200 };
-    if (res.status === 503) return { answers: true, ok: false, status: 503 };
-    if (res.status === 404) return { answers: false, ok: false, status: 404 };
-    return { answers: res.status >= 500, ok: res.ok, status: res.status };
+    if (res.status === 200) {
+      await res.body?.cancel().catch(() => {});
+      return { answers: true, ok: true, status: 200 };
+    }
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {});
+      return { answers: false, ok: false, status: 404 };
+    }
+    const detail = await readHealthDetail(res);
+    const probe: HealthEndpointProbe =
+      res.status === 503
+        ? { answers: true, ok: false, status: 503 }
+        : { answers: res.status >= 500, ok: res.ok, status: res.status };
+    if (detail !== undefined) probe.detail = detail;
+    return probe;
   } catch {
     return { answers: false, ok: false };
   }
+}
+
+/** Map a failing `/health` probe to its operator-facing reason, or `undefined` when `/health` did not fail. */
+export function healthFailureReason(health?: HealthEndpointProbe): string | undefined {
+  if (!health?.answers || health.ok) return undefined;
+  if (health.detail === "stalled") return "engine stalled (/health returned 503); run /mlx-restart";
+  return "generation worker died (/health returned 503); run /mlx-restart";
 }
 
 /** Connect first; ask /health and /v1/models only when the connect is accepted, so nothing listening costs no HTTP request. */
@@ -62,7 +124,16 @@ export function createHealthProbe(deps: HealthProbeDeps = {}): ProbeHealth {
     if (!accepts) return { accepts: false, models: { answers: false } };
     const health = await healthProbe({ baseUrl, timeoutMs });
     if (health.status === 503) {
-      return { accepts: true, health: { answers: true, ok: false, status: 503 }, models: { answers: false } };
+      return {
+        accepts: true,
+        health: {
+          answers: true,
+          ok: false,
+          status: 503,
+          ...(health.detail !== undefined ? { detail: health.detail } : {}),
+        },
+        models: { answers: false },
+      };
     }
     return { accepts: true, health, models: await models({ baseUrl, timeoutMs }) };
   };

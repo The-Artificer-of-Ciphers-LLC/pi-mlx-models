@@ -17,6 +17,7 @@ import { SAFE_CHOICE_NOTE } from "./configedit.js";
 import { runConfigMenu } from "./configmenu.js";
 import { cleanLabel, clipDiagnostic, redactCredentials, redactIdCredentials } from "./diagnostic.js";
 import { discoverModelIds } from "./discovery.js";
+import { DEFAULT_SERVER_ENGINE, type ServerEngineId } from "./engine.js";
 import { createFlagProbe, partitionFlags, skippedNotice, type ProbeResult, type VersionResult } from "./flagprobe.js";
 import { MODEL_PRESETS, resolveModel, type ModelPreset } from "./presets.js";
 import {
@@ -41,6 +42,7 @@ import {
   PROFILE_FLAG_SPEC,
   buildLaunch,
   cliFlagSpecs,
+  describeEngine,
   describeFlags,
   describeInstall,
   describeProfile,
@@ -64,7 +66,7 @@ import {
 } from "./settings.js";
 import { lastLaunchPath, readLastLaunch, writeLastLaunch } from "./laststate.js";
 import { parseStartArgs, type CliFlagValue } from "./startargs.js";
-import { classifyHealth, createHealthProbe, formatStatus, type ProbeHealth, type SessionState, type StatusView } from "./status.js";
+import { classifyHealth, createHealthProbe, formatStatus, healthFailureReason, type ProbeHealth, type SessionState, type StatusView } from "./status.js";
 
 const PROGRESS_WIDGET = "mlx-progress";
 
@@ -128,6 +130,7 @@ interface LaunchRecord {
   address: ServerAddress;
   baseUrl: string;
   profileLine: string;
+  engineLine: string;
   flagsLine: string;
   requestLine: string;
   /** True once the model information is stored; until then /mlx-status says loading. */
@@ -198,7 +201,7 @@ export interface ExtensionDeps {
   /** Where layered settings are read from; the global file is read again on every /mlx-start. */
   settings: SettingsSource;
   /** Asks the installed mlx-lm which server flags it supports (the venv must exist). */
-  probeFlags: () => Promise<ProbeResult>;
+  probeFlags: (engine?: ServerEngineId) => Promise<ProbeResult>;
   /** Asks the installed mlx-lm for its version only (cheap, no mlx import); used when an exact pin is configured. */
   installedVersion: () => Promise<VersionResult>;
   /** The probe /mlx-status uses: whether a connect to the address is accepted and, if so, whether /v1/models answers. */
@@ -209,7 +212,7 @@ export interface ExtensionDeps {
    * True when the MLX runtime (the venv and its mlx-lm) is usable; auto-start asks it and never installs anything. "timed out"
    * means the import check did not finish, which is not the same as a missing runtime.
    */
-  runtimeInstalled: () => Promise<boolean | "timed out">;
+  runtimeInstalled: (engine?: ServerEngineId) => Promise<boolean | "timed out">;
   /**
    * Receives the promise of the background work the session_start hook started, so a test can wait for it. Not a timeout and
    * not set in production: the hook returns at once either way.
@@ -281,12 +284,12 @@ function withDefaults(overrides: Partial<ExtensionDeps>): ExtensionDeps {
     discoverModelIds: overrides.discoverModelIds ?? ((baseUrl) => discoverModelIds({ baseUrl })),
     readModelConfig: overrides.readModelConfig ?? createModelConfigReader(),
     settings: overrides.settings ?? { env: process.env, globalConfigPath: GLOBAL_CONFIG_PATH, home: homedir() },
-    probeFlags: overrides.probeFlags ?? probe.probe,
+    probeFlags: overrides.probeFlags ?? ((engine) => probe.probe(engine)),
     installedVersion: overrides.installedVersion ?? probe.installedVersion,
     probeHealth: overrides.probeHealth ?? createHealthProbe(),
     probePort: overrides.probePort ?? probePort,
-    runtimeInstalled: overrides.runtimeInstalled ?? (async () => {
-      const check = await runtimeCheck();
+    runtimeInstalled: overrides.runtimeInstalled ?? (async (engine) => {
+      const check = await runtimeCheck(undefined, { engine });
       return check === "timed out" ? check : check === "installed";
     }),
     ...(overrides.trackBackground === undefined ? {} : { trackBackground: overrides.trackBackground }),
@@ -375,7 +378,7 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
   } | null = null;
 
   const policyKeyOf = (policy: InstallPolicy | undefined): string =>
-    JSON.stringify([policy?.version ?? "latest", policy?.pipIndex ?? DEFAULT_PIP_INDEX]);
+    JSON.stringify([policy?.version ?? "latest", policy?.pipIndex ?? DEFAULT_PIP_INDEX, policy?.engine ?? DEFAULT_SERVER_ENGINE]);
 
   /**
    * Run (or join) the runtime install. Concurrent callers never run two installs in one venv: a caller
@@ -728,6 +731,7 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
       address: launch.address,
       baseUrl: launch.baseUrl,
       profileLine: describeProfile(launch),
+      engineLine: describeEngine(launch),
       flagsLine: describeFlags(launch),
       requestLine: describeRequest(launch),
       ready: false,
@@ -770,7 +774,11 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
       // The first-run install honours the same index and pin as /mlx-init; an importable venv still returns before any pip call (D-07).
       await install({
         upgrade: false,
-        policy: { version: installSettings.version, pipIndex: installSettings.pipIndex },
+        policy: {
+          version: installSettings.version,
+          pipIndex: installSettings.pipIndex,
+          ...(launch.engine !== DEFAULT_SERVER_ENGINE ? { engine: launch.engine } : {}),
+        },
         onEvent: (e) => {
           if (!isStale()) progress.update(0, { state: "active", detail: e.detail });
         },
@@ -793,17 +801,23 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
       }
 
       // Ask the installed server which of the configured optional flags it supports. Only a launch that has some
-      // pays for it (a default launch is exactly as fast as before), and only now: the venv has to exist (D-18).
+      // (or a non-default engine) pays for it (a default launch is exactly as fast as before), and only now: the venv has to exist (D-18).
       const skipped = new Set<string>();
-      if (launch.flags.some((flag) => !flag.core)) {
+      const hasOptionalFlags = launch.flags.some((flag) => !flag.core);
+      if (launch.engine !== DEFAULT_SERVER_ENGINE || hasOptionalFlags) {
         progress.update(0, { state: "active", detail: "Checking which server flags mlx-lm supports" });
-        const probe = await deps.probeFlags();
+        const probe = await deps.probeFlags(launch.engine);
         if (isStale()) return;
+        if (!probe.ok && probe.engineUnavailable === true) {
+          throw new Error(probe.reason);
+        }
         const split = partitionFlags(launch.flags, probe);
         for (const flag of split.skipped) skipped.add(flag.flag);
         // A plain notification, never through the once-per-text set: every launch that skips something says so.
         if (!probe.ok) {
-          ctx.ui.notify(`Could not check which flags mlx-lm supports (${probe.reason}); passing every configured flag.`, "warning");
+          if (hasOptionalFlags) {
+            ctx.ui.notify(`Could not check which flags mlx-lm supports (${probe.reason}); passing every configured flag.`, "warning");
+          }
         } else if (split.skipped.length > 0) {
           const pin =
             installSettings.version === "latest"
@@ -815,12 +829,13 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
       progress.done(0, "Runtime ready");
 
       const profileLine = describeProfile(launch);
+      const engineLine = describeEngine(launch);
       const flagsLine = describeFlags(launch, skipped);
       const requestLine = describeRequest(launch);
       const own = recordOf(mine);
       if (own !== null) own.flagsLine = flagsLine; // the line the start shows, skipped marks included
       ctx.ui.notify(
-        `Starting MLX server with ${model}${presetKey ? ` (preset: ${presetKey})` : ""}...${profileLine ? `\n${profileLine}` : ""}${flagsLine ? `\n${flagsLine}` : ""}${requestLine ? `\n${requestLine}` : ""}`,
+        `Starting MLX server with ${model}${presetKey ? ` (preset: ${presetKey})` : ""}...${profileLine ? `\n${profileLine}` : ""}${engineLine ? `\n${engineLine}` : ""}${flagsLine ? `\n${flagsLine}` : ""}${requestLine ? `\n${requestLine}` : ""}`,
         "info",
       );
       // KV quantization turns batching off. Told on every launch, through no once-per-text set and with no state kept (D-09).
@@ -1025,7 +1040,7 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
     }
 
     // The runtime is only looked at, never installed: a missing one is /mlx-init's job (D-27, T-06-36).
-    const installed = await deps.runtimeInstalled();
+    const installed = await deps.runtimeInstalled(prepared.engine);
     if (superseded()) return;
     if (installed === "timed out") {
       ctx.ui.notify("auto-start skipped: the check that mlx-lm can be imported timed out; run /mlx-start to start by hand", "warning");
@@ -1084,7 +1099,11 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
           ctx.ui.notify(`mlx-init failed: ${formatProjectRefusal(prepared.projectViolations, deps.settings.globalConfigPath)}`, "error");
           return;
         }
-        const policy: InstallPolicy = { version: prepared.install.version, pipIndex: prepared.install.pipIndex };
+        const policy: InstallPolicy = {
+          version: prepared.install.version,
+          pipIndex: prepared.install.pipIndex,
+          ...(prepared.install.engine !== undefined ? { engine: prepared.install.engine } : {}),
+        };
 
         const mine = (initEpoch += 1);
         const isStale = () => initEpoch !== mine;
@@ -1312,8 +1331,7 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
         // Health is observed, never stored. A record that was cleared or replaced during the probe no longer describes it.
         const record = snapshot !== null && recordOf(snapshot.epoch) !== null ? snapshot : null;
         const session: SessionState = record === null ? "none" : record.ready ? "ready" : "starting";
-        const healthReason =
-          probe.health?.status === 503 ? "generation worker died (/health returned 503); run /mlx-restart" : undefined;
+        const healthReason = healthFailureReason(probe.health);
         const view: StatusView = {
           health: classifyHealth(session, probe),
           ...(healthReason === undefined ? {} : { healthReason }),
@@ -1326,7 +1344,11 @@ export function createExtension(overrides: Partial<ExtensionDeps> = {}) {
                   modelId: record.modelId,
                   ...(record.presetKey === undefined ? {} : { presetKey: record.presetKey }),
                   profileLine: record.profileLine,
-                  flagsLine: record.flagsLine,
+                  flagsLine: record.engineLine
+                    ? record.flagsLine
+                      ? `${record.engineLine}\n${record.flagsLine}`
+                      : record.engineLine
+                    : record.flagsLine,
                   requestLine: record.requestLine,
                   // The line the start showed, from the model information the start kept; nothing is read again (D-10).
                   ...(record.ready && loaded !== null && loaded.id === record.modelId ? { modelLine: describeModel(loaded.info) } : {}),

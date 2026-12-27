@@ -29,6 +29,14 @@ if (process.env.STUB_ARGV_FILE) {
   writeFileSync(process.env.STUB_ARGV_FILE, JSON.stringify(process.argv.slice(2)));
 }
 
+// Optionally record selected environment variables so a test can prove which env reached the process.
+if (process.env.STUB_ENV_FILE) {
+  writeFileSync(
+    process.env.STUB_ENV_FILE,
+    JSON.stringify({ MLX_ENABLE_INT8_QMM: process.env.MLX_ENABLE_INT8_QMM ?? null }),
+  );
+}
+
 const { model, host, port } = parseArgs(process.argv.slice(2));
 const mode = process.env.STUB_MODE ?? "ok";
 const listenDelayMs = Number(process.env.STUB_LISTEN_DELAY_MS ?? 0);
@@ -194,6 +202,23 @@ const modes = {
     listen((req, res) => {
       if (req.method === "GET" && req.url === "/health") {
         json(res, 503, { status: "unhealthy" });
+        return;
+      }
+      okHandler(req, res);
+    });
+  },
+
+  // /v1/models answers 200, /health returns 503 {"status":"stalled"}, /v1/chat/completions returns 503.
+  stalled() {
+    listen((req, res) => {
+      if (req.method === "GET" && req.url === "/health") {
+        json(res, 503, { status: "stalled" });
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        drain(req).then(() => {
+          json(res, 503, { error: "engine stalled" });
+        });
         return;
       }
       okHandler(req, res);

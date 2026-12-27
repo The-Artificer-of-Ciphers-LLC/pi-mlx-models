@@ -104,18 +104,36 @@ const posInt = (holder: Record<string, unknown>, key: string): number | undefine
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 };
 
-/** `config[key].max_position_embeddings` when `key` is an own object holding a positive safe integer. */
+const CONTEXT_KEYS = [
+  "max_position_embeddings",
+  "n_positions",
+  "max_seq_len",
+  "seq_length",
+  "max_sequence_length",
+  "max_seq_length",
+  "seq_len",
+] as const;
+
+/** First positive safe integer among `CONTEXT_KEYS` as an own property of `holder`. */
+const firstContextKey = (holder: Record<string, unknown>): number | undefined => {
+  for (const key of CONTEXT_KEYS) {
+    const value = posInt(holder, key);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+};
+
+/** `config[key]` when `key` is an own object holding a positive safe integer in any of `CONTEXT_KEYS`. */
 const nestedWindowOf = (config: Record<string, unknown>, key: string): number | undefined => {
   if (!Object.hasOwn(config, key)) return undefined;
   const child = config[key];
-  return isRecord(child) ? posInt(child, "max_position_embeddings") : undefined;
+  return isRecord(child) ? firstContextKey(child) : undefined;
 };
 
 /**
- * The context window a `config.json` declares (D-01): `text_config.max_position_embeddings`,
- * `llm_config.max_position_embeddings`, or `language_config.max_position_embeddings` when that is a positive safe integer,
- * else top-level `max_position_embeddings`, `n_positions`, or `max_seq_len`, else nothing. Only named own properties are
- * read, so a `__proto__` key or an inherited value changes nothing (T-05-06).
+ * The context window a `config.json` declares (D-01): `text_config`, `llm_config`, then `language_config` across
+ * `CONTEXT_KEYS` when that is a positive safe integer, else top-level `config` across `CONTEXT_KEYS`, else nothing.
+ * Only named own properties are read, so a `__proto__` key or an inherited value changes nothing (T-05-06).
  */
 export function contextWindowOf(config: unknown): number | undefined {
   if (!isRecord(config)) return undefined;
@@ -123,9 +141,7 @@ export function contextWindowOf(config: unknown): number | undefined {
     nestedWindowOf(config, "text_config") ??
     nestedWindowOf(config, "llm_config") ??
     nestedWindowOf(config, "language_config") ??
-    posInt(config, "max_position_embeddings") ??
-    posInt(config, "n_positions") ??
-    posInt(config, "max_seq_len")
+    firstContextKey(config)
   );
 }
 

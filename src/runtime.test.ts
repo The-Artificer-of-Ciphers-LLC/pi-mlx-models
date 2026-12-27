@@ -756,3 +756,53 @@ test("run aborts immediately when signal is aborted", async () => {
     /cancelled/,
   );
 });
+
+test("runtimeCheck and runtimeInstalled check mlx_lm.server_v2 when engine is v2", async () => {
+  const { host, calls } = fakeHost({ venv: true });
+  assert.equal(await runtimeCheck(host, { engine: "v2" }), "installed");
+  assert.equal(await runtimeInstalled(host, { engine: "v2" }), true);
+  assert.deepEqual(calls, [
+    [VENV_PYTHON, "-c", "import mlx_lm, mlx_lm.server_v2"],
+    [VENV_PYTHON, "-c", "import mlx_lm, mlx_lm.server_v2"],
+  ]);
+});
+
+test("ensureInstalled installs mlx-lm[server] when switching to v2 and server_v2 is missing", async () => {
+  const calls: string[][] = [];
+  const { host } = fakeHost({
+    venv: true,
+    run: async (cmd, args, onLine) => {
+      calls.push([cmd, ...args]);
+      if (args[0] === "--version") onLine?.("Python 3.12.0");
+      if (args[0] === "-c" && args[1] === "import mlx_lm, mlx_lm.server_v2") {
+        throw new Error("No module named mlx_lm.server_v2");
+      }
+    },
+  });
+  await ensureInstalled({ host, policy: { version: "latest", engine: "v2" } });
+  const pipInstalls = calls.filter((c) => c[2] === "pip" && c[3] === "install");
+  assert.equal(pipInstalls.length, 2);
+  assert.equal(pipInstalls[1][5], "mlx-lm[server]>=0.24.0");
+});
+
+test("ensureInstalled installs pinned mlx-lm[server]==version for v2 and short-circuits when v2 is already present", async () => {
+  const calls: string[][] = [];
+  const missingV2 = fakeHost({
+    venv: true,
+    run: async (cmd, args, onLine) => {
+      calls.push([cmd, ...args]);
+      if (args[0] === "--version") onLine?.("Python 3.12.0");
+      if (args[0] === "-c" && args[1] === "import mlx_lm, mlx_lm.server_v2") {
+        throw new Error("No module named mlx_lm.server_v2");
+      }
+    },
+  });
+  await ensureInstalled({ host: missingV2.host, policy: { version: "0.33.0", engine: "v2" } });
+  const pipInstalls = calls.filter((c) => c[2] === "pip" && c[3] === "install");
+  assert.equal(pipInstalls.length, 2);
+  assert.equal(pipInstalls[1][5], "mlx-lm[server]==0.33.0");
+
+  const hasV2 = fakeHost({ venv: true });
+  await ensureInstalled({ host: hasV2.host, policy: { version: "0.33.0", engine: "v2" } });
+  assert.deepEqual(hasV2.calls, [[VENV_PYTHON, "-c", "import mlx_lm, mlx_lm.server_v2"]]);
+});

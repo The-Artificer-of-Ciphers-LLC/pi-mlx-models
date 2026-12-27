@@ -1,6 +1,6 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import type { ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -75,17 +75,18 @@ async function harness(
   const globalConfigPath = join(dir, "data", "config.json");
   const argvFile = join(dir, "argv.json");
   const requestFile = join(dir, "requests.jsonl");
+  const envFile = join(dir, "env.json");
 
   const base = createSystemHost({
     command: process.execPath,
     buildArgs: stubArgs,
-    env: { STUB_MODE: extras.stubMode ?? "ok", STUB_ARGV_FILE: argvFile, STUB_REQUEST_FILE: requestFile },
+    env: { STUB_MODE: extras.stubMode ?? "ok", STUB_ARGV_FILE: argvFile, STUB_REQUEST_FILE: requestFile, STUB_ENV_FILE: envFile },
   });
   const children: ChildProcess[] = [];
   const host: ServerHost = {
     ...base,
-    spawn: (model, address, extraArgs) => {
-      const child = base.spawn(model, address, extraArgs) as ChildProcess;
+    spawn: (model, address, extraArgs, extraEnv) => {
+      const child = base.spawn(model, address, extraArgs, extraEnv) as ChildProcess;
       children.push(child);
       return child;
     },
@@ -162,6 +163,7 @@ async function harness(
       writeFileSync(join(fakeCtx.ctx.cwd, ".pi", "pi-mlx-models.json"), JSON.stringify(value));
     },
     argv: (): string[] => JSON.parse(readFileSync(argvFile, "utf8")),
+    envVars: (): Record<string, string> => JSON.parse(readFileSync(envFile, "utf8")),
     start: (input = "qwen3_4b") => fakePi.commands.get("mlx-start")!(input, fakeCtx.ctx),
     last: (input = "") => fakePi.commands.get("mlx-last")!(input, fakeCtx.ctx),
     status: (input = "") => fakePi.commands.get("mlx-status")!(input, fakeCtx.ctx),
@@ -2301,5 +2303,39 @@ test("real pi-ai openai-completions payload shape through before_provider_reques
   assert.equal("store" in captured, false);
   const messages = captured.messages as Array<{ role: string }>;
   assert.equal(messages[0]?.role, "system", "reasoning model with supportsDeveloperRole: false uses system, not developer");
+  await h.stop();
+});
+
+test("stalled server (STUB_MODE=stalled) is reported by /mlx-status as down with engine stalled", { timeout: 30_000 }, async (t) => {
+  const port = await freePort();
+  const h = await harness(t, {}, {});
+  h.writeConfig({ server: { port } });
+
+  const child = spawn(process.execPath, stubArgs("qwen3_4b", { host: "127.0.0.1", port }), {
+    env: { ...process.env, STUB_MODE: "stalled" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+
+  // Wait until the stub is listening on the loopback port.
+  for (let i = 0; i < 40; i += 1) {
+    if (!(await connectRefused(port))) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+
+  await h.status();
+  const statusNote = h.notes.at(-1)?.message ?? "";
+  assert.match(statusNote, /status: down \(engine stalled \(\/health returned 503\); run \/mlx-restart\)/);
+});
+
+test("server.int8Qmm: true propagates MLX_ENABLE_INT8_QMM=1 to the real spawned stub process", { timeout: 30_000 }, async (t) => {
+  const port = await freePort();
+  const h = await harness(t, {}, {});
+  h.writeConfig({ server: { port, int8Qmm: true } });
+
+  await h.start("qwen3_4b");
+  assert.equal(h.envVars().MLX_ENABLE_INT8_QMM, "1");
   await h.stop();
 });
